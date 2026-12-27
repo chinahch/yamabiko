@@ -1,0 +1,73 @@
+workflows:
+  ios15-trollstore-unsigned:
+    name: YamabikoVPN iOS 15.0 (unsigned IPA)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install Go 1.27.5
+        script: |
+          set -euo pipefail
+          GO_VER="1.27.5"
+          ARCH="$(uname -m)"
+          if [ "$ARCH" = "arm64" ]; then
+            GO_ARCH="arm64"
+          else
+            GO_ARCH="amd64"
+          fi
+          curl -fsSL "https://go.dev/dl/go${GO_VER}.darwin-${GO_ARCH}.tar.gz" -o /tmp/go.tar.gz
+          rm -rf "$CM_BUILD_DIR/.go"
+          mkdir -p "$CM_BUILD_DIR/.go"
+          tar -C "$CM_BUILD_DIR/.go" -xzf /tmp/go.tar.gz
+          rm -f /tmp/go.tar.gz
+          echo "PATH=$CM_BUILD_DIR/.go/go/bin:$HOME/go/bin:$PATH" >> "$CM_ENV"
+          "$CM_BUILD_DIR/.go/go/bin/go" version
+      - name: Build Yamabiko.xcframework (iOS 15.0+)
+        script: |
+          set -euo pipefail
+          export PATH="$CM_BUILD_DIR/.go/go/bin:$HOME/go/bin:$PATH"
+          go version
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          go get golang.org/x/mobile/bind@latest
+          "$(go env GOPATH)/bin/gomobile" init
+          "$(go env GOPATH)/bin/gomobile" bind -target=ios -iosversion=15.0 -o Yamabiko.xcframework ./mobile
+          du -sh Yamabiko.xcframework
+          git checkout -- go.mod go.sum
+      - name: Install prebuilt xcodegen and ldid (zero Homebrew)
+        script: |
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/.tools"
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -q -o /tmp/xcodegen.zip -d "$CM_BUILD_DIR/.tools"
+          rm -f /tmp/xcodegen.zip
+          if [ "$(uname -m)" = "arm64" ]; then
+            LDID_ASSET="ldid_macosx_arm64"
+          else
+            LDID_ASSET="ldid_macosx_x86_64"
+          fi
+          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/latest/download/${LDID_ASSET}" -o "$CM_BUILD_DIR/.tools/ldid"
+          chmod +x "$CM_BUILD_DIR/.tools/ldid"
+          echo "PATH=$CM_BUILD_DIR/.tools/xcodegen/bin:$CM_BUILD_DIR/.tools:$PATH" >> "$CM_ENV"
+          "$CM_BUILD_DIR/.tools/xcodegen/bin/xcodegen" --version
+      - name: Build and pack unsigned IPA (iOS 15.0+)
+        script: |
+          set -euo pipefail
+          export PATH="$CM_BUILD_DIR/.tools/xcodegen/bin:$CM_BUILD_DIR/.tools:$PATH"
+          cd mobile/vpn
+          mkdir -p Frameworks
+          cp -R ../../Yamabiko.xcframework Frameworks/
+          xcodegen generate
+          xcodebuild -project YamabikoVPN.xcodeproj -scheme YamabikoVPN -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          APP="build/Build/Products/Release-iphoneos/YamabikoVPN.app"
+          echo "=== Info.plist MinimumOSVersion ==="
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+          echo "=== Tunnel Info.plist MinimumOSVersion ==="
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/PlugIns/YamabikoTunnel.appex/Info.plist"
+          sh pack.sh "$APP" yamabiko-vpn-ios15-unsigned.ipa
+          shasum -a 256 yamabiko-vpn-ios15-unsigned.ipa
+    artifacts:
+      - mobile/vpn/yamabiko-vpn-ios15-unsigned.ipa
