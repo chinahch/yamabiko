@@ -65,6 +65,9 @@ workflows:
           APP="build/Build/Products/Release-iphoneos/YamabikoVPN.app"
           echo "=== Info.plist MinimumOSVersion ==="
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+          echo "=== Info.plist CFBundleIcons ==="
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP/Info.plist" || true
+          ls -la "$APP/Assets.car" || true
           echo "=== Tunnel Info.plist MinimumOSVersion ==="
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/PlugIns/YamabikoTunnel.appex/Info.plist"
           sh pack.sh "$APP" yamabiko-vpn-ios15-unsigned.ipa

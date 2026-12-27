@@ -13,6 +13,14 @@ struct Lane: Identifiable, Equatable {
   var id: String { name }
 }
 
+/// A saved subscription URL managed in the app.
+struct SavedSubscription: Identifiable, Codable, Equatable {
+  var id: UUID = UUID()
+  var name: String
+  var url: String
+  var updatedAt: Date?
+}
+
 /// The VPN configuration the system keeps for this application, the
 /// configuration text behind it, and what the running tunnel says of itself.
 /// The tunnel runs in the extension's process: it is asked through provider
@@ -36,6 +44,12 @@ final class TunnelModel: ObservableObject {
   @Published private(set) var network = Mesh(state: "none")
   @Published private(set) var things: [String: [Thing]] = [:]  // by the machine's name
   @Published var invitation: Invitation?  // what is asked about: a line that was opened, or none yet
+  @Published private(set) var subscriptions: [SavedSubscription] = []
+  @Published private(set) var activeSubscriptionID: UUID?
+  @Published private(set) var updatingSubscriptionID: UUID?
+
+  private let subscriptionsKey = "yamabiko.subscriptions.v1"
+  private let activeSubscriptionKey = "yamabiko.activeSubscriptionID.v1"
 
   private var manager: NETunnelProviderManager?
   private var observer: NSObjectProtocol?
@@ -90,6 +104,7 @@ final class TunnelModel: ObservableObject {
 
   /// Reads what was kept, and the VPN configuration if the system has one.
   func load() async {
+    loadSubscriptions()
     if let file = configFile, let text = try? String(contentsOf: file, encoding: .utf8) {
       config = text
     }
@@ -226,6 +241,111 @@ final class TunnelModel: ObservableObject {
     manager?.connection.stopVPNTunnel()
   }
 
+  // MARK: subscriptions
+
+  private func loadSubscriptions() {
+    if let data = UserDefaults.standard.data(forKey: subscriptionsKey),
+      let list = try? JSONDecoder().decode([SavedSubscription].self, from: data)
+    {
+      subscriptions = list
+    }
+    if let raw = UserDefaults.standard.string(forKey: activeSubscriptionKey),
+      let id = UUID(uuidString: raw),
+      subscriptions.contains(where: { $0.id == id })
+    {
+      activeSubscriptionID = id
+    } else {
+      activeSubscriptionID = nil
+    }
+  }
+
+  private func saveSubscriptions() {
+    if let data = try? JSONEncoder().encode(subscriptions) {
+      UserDefaults.standard.set(data, forKey: subscriptionsKey)
+    }
+    if let id = activeSubscriptionID {
+      UserDefaults.standard.set(id.uuidString, forKey: activeSubscriptionKey)
+    } else {
+      UserDefaults.standard.removeObject(forKey: activeSubscriptionKey)
+    }
+  }
+
+  private func defaultSubscriptionName(for urlString: String) -> String {
+    if let host = URL(string: urlString)?.host, !host.isEmpty {
+      return host
+    }
+    return urlString
+  }
+
+  /// Adds or updates a subscription URL, fetches it, and activates its configuration.
+  func addSubscription(name: String, url: String) async -> Bool {
+    let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    problem = nil
+    guard trimmedURL.hasPrefix("https://") || trimmedURL.hasPrefix("http://"),
+      URL(string: trimmedURL) != nil
+    else {
+      problem = NSLocalizedString("Enter a valid http:// or https:// subscription URL.", comment: "")
+      return false
+    }
+    if let existing = subscriptions.first(where: { $0.url == trimmedURL }) {
+      var updated = existing
+      if !trimmedName.isEmpty { updated.name = trimmedName }
+      if let idx = subscriptions.firstIndex(where: { $0.id == existing.id }) {
+        subscriptions[idx] = updated
+        saveSubscriptions()
+      }
+      return await refreshSubscription(updated)
+    }
+    let sub = SavedSubscription(
+      name: trimmedName.isEmpty ? defaultSubscriptionName(for: trimmedURL) : trimmedName,
+      url: trimmedURL,
+      updatedAt: nil
+    )
+    updatingSubscriptionID = sub.id
+    defer { updatingSubscriptionID = nil }
+    guard await makeConfig(from: trimmedURL) else { return false }
+    var saved = sub
+    saved.updatedAt = Date()
+    subscriptions.append(saved)
+    activeSubscriptionID = saved.id
+    saveSubscriptions()
+    return true
+  }
+
+  /// Re-fetches a saved subscription URL and activates its updated configuration.
+  @discardableResult
+  func refreshSubscription(_ sub: SavedSubscription) async -> Bool {
+    problem = nil
+    updatingSubscriptionID = sub.id
+    defer { updatingSubscriptionID = nil }
+    guard await makeConfig(from: sub.url) else { return false }
+    if let idx = subscriptions.firstIndex(where: { $0.id == sub.id }) {
+      subscriptions[idx].updatedAt = Date()
+    } else {
+      var added = sub
+      added.updatedAt = Date()
+      subscriptions.append(added)
+    }
+    activeSubscriptionID = sub.id
+    saveSubscriptions()
+    return true
+  }
+
+  /// Deletes a saved subscription. If it was active, clears the configuration and stops the tunnel.
+  func deleteSubscription(_ sub: SavedSubscription) {
+    subscriptions.removeAll { $0.id == sub.id }
+    if activeSubscriptionID == sub.id {
+      activeSubscriptionID = nil
+      config = ""
+      save()
+      if status == .connected || status == .connecting || status == .reasserting {
+        disconnect()
+      }
+    }
+    saveSubscriptions()
+  }
+
   /// Takes what was copied elsewhere: an invitation or a share, the links of servers,
   /// the address of a subscription, or a configuration.
   func take(pasted: String) async {
@@ -234,9 +354,13 @@ final class TunnelModel: ObservableObject {
     if text.isEmpty { return }
     if Invitation.isOne(text) {
       invitation = Invitation(line: text)
-    } else if ["tsubasa://", "https://", "http://"].contains(where: { text.hasPrefix($0) }) {
+    } else if text.hasPrefix("https://") || text.hasPrefix("http://") {
+      _ = await addSubscription(name: "", url: text)
+    } else if text.hasPrefix("tsubasa://") {
       _ = await makeConfig(from: text)
     } else {
+      activeSubscriptionID = nil
+      saveSubscriptions()
       config = text
       save()
     }

@@ -34,6 +34,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -605,7 +606,7 @@ func run(path string, verbose bool) {
 	node := newMeshNode(ctx, doc, path, dev.Name(), relay.Adapter{Addr: own4.Addr(), MTU: mtu, Write: func(p []byte) error { _, e := dev.Write(p); return e }}, cfg)
 	node.by = machineResolvers(physIdx, physName)
 	routers = append(routers, node) // what is for another of the owner's machines goes by no exit
-	routers = append(routers, linkOnly{own4})
+	routers = append(routers, linkOnly{own: own4})
 	if desk != nil {
 		routers = append(routers, desk)
 	}
@@ -961,19 +962,28 @@ func tunAddrs(d *conf.Doc) (v4, v6 netip.Prefix) {
 // linkOnly drops what the system says to its adapter's link -- multicast, broadcasts, and
 // what is for a link-local IPv6 address: nobody beyond the link can answer it, and an idle
 // machine says it all the time.
-type linkOnly struct{ own netip.Prefix }
+type linkOnly struct {
+	own    netip.Prefix
+	ownDyn *atomic.Pointer[netip.Prefix]
+}
 
 func (l linkOnly) RouteOutbound(pkt []byte) bool {
+	own := l.own
+	if l.ownDyn != nil {
+		if p := l.ownDyn.Load(); p != nil {
+			own = *p
+		}
+	}
 	switch {
 	case len(pkt) >= 40 && pkt[0]>>4 == 6:
 		return pkt[24] != 0xff && (pkt[24] != 0xfe || pkt[25]&0xc0 != 0x80)
 	case len(pkt) >= 20 && pkt[0]>>4 == 4:
 		dst := [4]byte(pkt[16:20])
-		last := l.own.Addr().As4()
-		for i := l.own.Bits(); i < 32; i++ {
+		last := own.Addr().As4()
+		for i := own.Bits(); i < 32; i++ {
 			last[i/8] |= 0x80 >> (i % 8)
 		}
-		return dst[0] < 224 && (dst != last || l.own.Bits() > 30)
+		return dst[0] < 224 && (dst != last || own.Bits() > 30)
 	}
 	return true
 }

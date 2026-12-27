@@ -42,8 +42,9 @@ type streamRouter struct {
 	udp    bool // UDP goes as datagrams on streams
 	http3  bool // HTTP/3 goes like other UDP; if not, it is turned down where TCP goes as streams (noHTTP3)
 	toApps func([]byte) error
-	own    netip.Prefix // the adapter's network: what is for it goes as packets, from this end's own address
-	own6   netip.Prefix // and its IPv6 one, where IPv6 is carried
+	own    netip.Prefix                 // the adapter's network: what is for it goes as packets, from this end's own address
+	ownDyn atomic.Pointer[netip.Prefix] // when set, overrides own (per-node tun-addr switching)
+	own6   netip.Prefix                 // and its IPv6 one, where IPv6 is carried
 	fit    fit          // what a datagram has to fit, where the adapter takes larger (within 0: it does not)
 	// stray says of a source that nothing can be answered to it through the
 	// tunnel: an address of this machine's other interfaces. nil where other
@@ -96,6 +97,19 @@ func newStreamRouter(engine injector, tcp, udp bool) *streamRouter {
 // setOpener gives the router the client that opens streams.
 func (r *streamRouter) setOpener(o streamOpener) { r.opener.Store(&openerBox{o}) }
 
+// setOwn updates the adapter's IPv4 network prefix atomically (per-node tun-addr).
+func (r *streamRouter) setOwn(p netip.Prefix) {
+	m := p.Masked()
+	r.ownDyn.Store(&m)
+}
+
+func (r *streamRouter) ownPrefix() netip.Prefix {
+	if p := r.ownDyn.Load(); p != nil {
+		return *p
+	}
+	return r.own
+}
+
 // placedOpener is an opener with more than one client behind it: openerTo is
 // the one a connection to addr goes by, nil when there is none to carry it.
 type placedOpener interface {
@@ -116,7 +130,8 @@ func (r *streamRouter) wayTo(addr string) flows.Way {
 // the client that has it carries them.
 func (r *streamRouter) available(udp bool, dst netip.Addr) bool {
 	b := r.opener.Load()
-	if b == nil || (r.own.IsValid() && r.own.Contains(dst)) || (r.own6.IsValid() && r.own6.Contains(dst)) {
+	own := r.ownPrefix()
+	if b == nil || (own.IsValid() && own.Contains(dst)) || (r.own6.IsValid() && r.own6.Contains(dst)) {
 		return false
 	}
 	var o any = b.streamOpener

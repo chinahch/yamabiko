@@ -24,6 +24,11 @@ struct ContentView: View {
 struct ServiceView: View {
   @EnvironmentObject private var model: TunnelModel
   @State private var editing = false
+  @State private var addingSub = false
+  @State private var newSubName = ""
+  @State private var newSubURL = ""
+  @State private var subBusy = false
+  @State private var subError: String?
 
   var body: some View {
     NavigationView {
@@ -100,6 +105,77 @@ struct ServiceView: View {
         }
 
         Section {
+          ForEach(model.subscriptions) { sub in
+            HStack(spacing: 10) {
+              VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                  if model.activeSubscriptionID == sub.id {
+                    Image(systemName: "checkmark.circle.fill")
+                      .foregroundColor(.accentColor)
+                      .font(.caption)
+                  }
+                  Text(verbatim: sub.name)
+                    .font(.body)
+                    .lineLimit(1)
+                }
+                Text(verbatim: subSubtitle(sub))
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+              }
+              Spacer(minLength: 4)
+              if model.updatingSubscriptionID == sub.id {
+                ProgressView()
+              } else {
+                Button {
+                  Task { await model.refreshSubscription(sub) }
+                } label: {
+                  Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .disabled(model.updatingSubscriptionID != nil)
+                .accessibilityLabel(Text("Update"))
+              }
+              Button(role: .destructive) {
+                model.deleteSubscription(sub)
+              } label: {
+                Image(systemName: "trash")
+              }
+              .buttonStyle(.borderless)
+              .disabled(model.updatingSubscriptionID == sub.id)
+              .accessibilityLabel(Text("Delete"))
+            }
+            .contentShape(Rectangle())
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+              Button(role: .destructive) {
+                model.deleteSubscription(sub)
+              } label: {
+                Label("Delete", systemImage: "trash")
+              }
+              Button {
+                Task { await model.refreshSubscription(sub) }
+              } label: {
+                Label("Update", systemImage: "arrow.clockwise")
+              }
+              .tint(.blue)
+            }
+          }
+          Button {
+            newSubName = ""
+            newSubURL = ""
+            subError = nil
+            addingSub = true
+          } label: {
+            Label("Add subscription", systemImage: "plus")
+          }
+          .disabled(model.updatingSubscriptionID != nil)
+        } header: {
+          Text("Subscriptions")
+        } footer: {
+          Text("Add, refresh, or delete subscription links. Updates take effect the next time the tunnel is turned on.")
+        }
+
+        Section {
           Button("Edit the configuration") { editing = true }
           Button("Paste a configuration") {
             if let text = UIPasteboard.general.string {
@@ -131,8 +207,85 @@ struct ServiceView: View {
       }
       .navigationTitle("yamabiko")
       .sheet(isPresented: $editing) { editor }
+      .sheet(isPresented: $addingSub) { addSubscriptionSheet }
     }
     .navigationViewStyle(.stack)
+  }
+
+  private var addSubscriptionSheet: some View {
+    NavigationView {
+      Form {
+        Section {
+          TextField("Name (optional)", text: $newSubName)
+            .disableAutocorrection(true)
+          TextField("https://...", text: $newSubURL)
+            .disableAutocorrection(true)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.URL)
+          Button("Paste URL from clipboard") {
+            if let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty
+            {
+              newSubURL = text
+              subError = nil
+            }
+          }
+        } header: {
+          Text("Subscription")
+        }
+        if let subError {
+          Section {
+            Text(subError).font(.footnote).foregroundStyle(.red)
+          }
+        }
+        if subBusy {
+          Section {
+            HStack {
+              ProgressView()
+              Text("Updating …").foregroundStyle(.secondary)
+            }
+          }
+        }
+      }
+      .navigationTitle("Add subscription")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItemGroup(placement: .cancellationAction) {
+          Button("Cancel") { addingSub = false }
+            .disabled(subBusy)
+        }
+        ToolbarItemGroup(placement: .confirmationAction) {
+          Button("Add") {
+            submitSubscription()
+          }
+          .disabled(subBusy || newSubURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }
+    }
+    .navigationViewStyle(.stack)
+  }
+
+  private func submitSubscription() {
+    subBusy = true
+    subError = nil
+    Task {
+      let ok = await model.addSubscription(name: newSubName, url: newSubURL)
+      subBusy = false
+      if ok {
+        addingSub = false
+      } else {
+        subError = model.problem
+      }
+    }
+  }
+
+  private func subSubtitle(_ sub: SavedSubscription) -> String {
+    let host = URL(string: sub.url)?.host ?? sub.url
+    guard let updated = sub.updatedAt else { return host }
+    let rel = RelativeDateTimeFormatter()
+    rel.unitsStyle = .short
+    let ago = rel.localizedString(for: updated, relativeTo: Date())
+    return "\(host) · \(ago)"
   }
 
   private var editor: some View {

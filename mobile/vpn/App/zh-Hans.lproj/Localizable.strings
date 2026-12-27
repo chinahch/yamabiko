@@ -55,3 +55,14 @@
 "This invitation is no longer valid." = "邀请已失效。";
 "It was used, has expired or was withdrawn. Request another." = "已被使用、已过期或已撤销，请重新获取。";
 "This share was used, has expired or was withdrawn." = "该分享已被使用、已过期或已撤销。";
+"Subscriptions" = "订阅";
+"Subscription" = "订阅";
+"Add subscription" = "添加订阅";
+"Add" = "添加";
+"Update" = "更新";
+"Updating …" = "正在更新…";
+"Delete" = "删除";
+"Name (optional)" = "名称（可选）";
+"Paste URL from clipboard" = "从剪贴板粘贴地址";
+"Add, refresh, or delete subscription links. Updates take effect the next time the tunnel is turned on." = "可添加、更新或删除订阅链接。更新在下次开启隧道时生效。";
+"Enter a valid http:// or https:// subscription URL." = "请输入有效的 http:// 或 https:// 订阅地址。";

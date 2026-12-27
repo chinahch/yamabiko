@@ -18,11 +18,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/netstack"
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/subscribe"
 	"github.com/AFK-in-RL/tsubasa/tun"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
@@ -232,7 +234,11 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	nodes, exitNames, addrs := pre.nodes, pre.exitNames, pre.addrs
 	activeNode, haveNode := pre.activeNode, pre.haveNode
 
-	tunPrefix, tun6 := tunAddrs(doc) // validated by prepare
+	baseTunPrefix, tun6 := tunAddrs(doc) // validated by prepare
+	tunPrefix := baseTunPrefix
+	if haveNode {
+		tunPrefix = nodeTunPrefix(baseTunPrefix, nodes, activeNode.Name)
+	}
 	mtu := tunMTU(doc)
 
 	ctx, stop := context.WithCancel(ctx)
@@ -303,17 +309,16 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	if opt.StateDir != "" {
 		listsBeside = filepath.Join(opt.StateDir, "yamabiko.toml")
 	}
-	var inside *netstack.Originator // asks from inside the tunnel: the desk's probes, and the lists
+	var inside *originatorSlot // asks from inside the tunnel: the desk's probes, and the lists
 	if nc.Enabled {
 		rules, err := nameRules(doc, listsBeside)
 		if err != nil {
 			return err
 		}
-		inside, err = netstack.NewOriginator(uint32(mtu), tunPrefix.Addr(), netip.Addr{}, sys.fromHere)
+		inside, err = newOriginatorSlot(ctx, uint32(mtu), tunPrefix.Addr(), sys.fromHere)
 		if err != nil {
 			return fmt.Errorf("names: %v", err)
 		}
-		go inside.Run(ctx)
 		defer inside.Close()
 		sys.toHere = inside.Inject
 		skip := append(resolverAddrs(nc.Domestic, nc.Probe), dnsOrNone(doc)...)
@@ -357,14 +362,18 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	// TCP for the tunnel as streams, as with an adapter of yamabiko's own.
 	streams := newStreamRouter(nil, doc.Bool("streams.tcp", true), doc.Bool("streams.udp", false))
 	streams.http3, streams.toApps = doc.Bool("streams.http3", false), toApps
-	streams.own = tunPrefix.Masked()
+	var ownDyn atomic.Pointer[netip.Prefix]
+	initialMasked := tunPrefix.Masked()
+	ownDyn.Store(&initialMasked)
+	streams.own = initialMasked
+	streams.setOwn(tunPrefix)
 	if tun6.IsValid() {
 		streams.own6 = tun6.Masked()
 	}
 	node := newMeshNode(ctx, doc, "", "", relay.Adapter{Addr: tunPrefix.Addr(), MTU: mtu, Write: toApps}, cfg)
 	var adapter given
 	node.ofSystem(opt.StateDir, func(nets []netip.Prefix) { adapter.set(func() { adapter.nets = nets }) })
-	sys.routers = append(sys.routers, node, linkOnly{tunPrefix})
+	sys.routers = append(sys.routers, node, linkOnly{own: tunPrefix, ownDyn: &ownDyn})
 	streamEngine, err := netstack.New(uint32(mtu), streams, toApps)
 	if err != nil {
 		return fmt.Errorf("stream engine: %v", err)
@@ -410,11 +419,51 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	node.start()
 	defer node.stop()
 	live.goOutBy(node)
+	var curTunMu sync.Mutex
+	curTun := tunPrefix
+	applyNodeTun := func(name string) {
+		if !haveNode {
+			return
+		}
+		next := nodeTunPrefix(baseTunPrefix, nodes, name)
+		curTunMu.Lock()
+		if next == curTun {
+			curTunMu.Unlock()
+			return
+		}
+		prev := curTun
+		curTun = next
+		curTunMu.Unlock()
+
+		masked := next.Masked()
+		ownDyn.Store(&masked)
+		streams.setOwn(next)
+		if inside != nil {
+			if err := inside.SetAddr(next.Addr()); err != nil {
+				log.Printf("yamabiko: inside stack for %s: %v", next, err)
+			}
+		}
+		adapter.set(func() {
+			adapter.all.Address = next.Addr().String()
+			adapter.all.Prefix = next.Bits()
+			adapter.alone.Address = next.Addr().String()
+			adapter.alone.Prefix = next.Bits()
+			adapter.alone.Inside = []string{masked.String()}
+		})
+		log.Printf("yamabiko: adapter address %s -> %s for node %q", prev, next, name)
+	}
+	if haveNode || desk != nil {
+		live.moved = func(lane string) {
+			if lane == defaultLane && haveNode {
+				applyNodeTun(live.run().name)
+			}
+			if desk != nil {
+				desk.DropAnswers()
+			}
+		}
+	}
 	if len(lanes) > 0 || desk != nil { // without lanes, a list may still name networks to refuse
 		_, routing, _ := laneRoutingOf(doc, desk) // validated by prepare
-		if desk != nil {
-			live.moved = func(string) { desk.DropAnswers() }
-		}
 		live.setLanes(lanes, routing)
 		mux.Place(live.place)
 		for _, name := range laneNames(lanes) {
@@ -697,12 +746,110 @@ var outsideDialer netstack.Dialer = &net.Dialer{Timeout: 15 * time.Second}
 // system's; nil is what the system trusts. Tests set it.
 var listsTLS *tls.Config
 
+type contextDialer interface {
+	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// nodeTunPrefix returns the IPv4 tun-addr prefix carried by node name when valid,
+// otherwise falling back to base.
+func nodeTunPrefix(base netip.Prefix, nodes []subscribe.Node, name string) netip.Prefix {
+	for _, n := range nodes {
+		if n.Name != name {
+			continue
+		}
+		if raw := strings.TrimSpace(n.IP); raw != "" {
+			if p, err := netip.ParsePrefix(raw); err == nil && usableIPv4Host(p) {
+				return p
+			}
+		}
+		break
+	}
+	return base
+}
+
+// originatorSlot wraps netstack.Originator so its local IPv4 source address can be
+// swapped when switching to a node whose tun-addr differs.
+type originatorSlot struct {
+	mtu    uint32
+	out    func([]byte) error
+	parent context.Context
+
+	mu     sync.Mutex
+	cur    *netstack.Originator
+	addr   netip.Addr
+	cancel context.CancelFunc
+}
+
+func newOriginatorSlot(ctx context.Context, mtu uint32, addr netip.Addr, out func([]byte) error) (*originatorSlot, error) {
+	o, err := netstack.NewOriginator(mtu, addr, netip.Addr{}, out)
+	if err != nil {
+		return nil, err
+	}
+	sctx, cancel := context.WithCancel(ctx)
+	go o.Run(sctx)
+	return &originatorSlot{mtu: mtu, out: out, parent: ctx, cur: o, addr: addr, cancel: cancel}, nil
+}
+
+func (s *originatorSlot) current() *netstack.Originator {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cur
+}
+
+func (s *originatorSlot) Inject(pkt []byte) {
+	if o := s.current(); o != nil {
+		o.Inject(pkt)
+	}
+}
+
+func (s *originatorSlot) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	o := s.current()
+	if o == nil {
+		return nil, errors.New("yamabiko: inside stack closed")
+	}
+	return o.DialContext(ctx, network, addr)
+}
+
+func (s *originatorSlot) SetAddr(addr netip.Addr) error {
+	s.mu.Lock()
+	if s.cur == nil || s.addr == addr {
+		s.mu.Unlock()
+		return nil
+	}
+	o, err := netstack.NewOriginator(s.mtu, addr, netip.Addr{}, s.out)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	old, oldCancel := s.cur, s.cancel
+	sctx, cancel := context.WithCancel(s.parent)
+	s.cur, s.addr, s.cancel = o, addr, cancel
+	s.mu.Unlock()
+	go o.Run(sctx)
+	oldCancel()
+	old.Close()
+	return nil
+}
+
+func (s *originatorSlot) Close() {
+	s.mu.Lock()
+	old, oldCancel := s.cur, s.cancel
+	s.cur, s.cancel = nil, nil
+	s.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if old != nil {
+		old.Close()
+	}
+}
+
 // insideDial opens connections from inside the tunnel for a program that asks
 // by name: the name is asked of resolver through the tunnel, and the
 // connection goes as a stream where the exit takes them, as packets from the
 // stack inside where it does not. own marks a socket of that stack's so that
 // its answers come back to it.
-func insideDial(inside *netstack.Originator, own func(net.Conn) net.Conn, streams streamOpener, resolver netip.AddrPort) func(context.Context, string, string) (net.Conn, error) {
+func insideDial(inside contextDialer, own func(net.Conn) net.Conn, streams streamOpener, resolver netip.AddrPort) func(context.Context, string, string) (net.Conn, error) {
 	packets := dialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c, err := inside.DialContext(ctx, network, addr)
 		if err != nil {
