@@ -264,6 +264,20 @@ func prepare(doc *conf.Doc, verbose bool) (*prepared, error) {
 		cfg.Control = wireControl(tunName)
 		probeControl = cfg.Control
 	}
+	if pp := os.Getenv("TSUBASA_PROTECT_PATH"); pp != "" {
+		if protect := androidProtectControl(pp); protect != nil {
+			prev := cfg.Control
+			cfg.Control = func(network, address string, c syscall.RawConn) error {
+				if prev != nil {
+					if err := prev(network, address, c); err != nil {
+						return err
+					}
+				}
+				return protect(network, address, c)
+			}
+			probeControl = cfg.Control
+		}
+	}
 	activeNode, haveNode := pickNode(nodes, configActive(doc))
 	if len(nodes) > 0 && !haveNode {
 		return nil, fmt.Errorf("active node %q does not exist", doc.Str("active", ""))
