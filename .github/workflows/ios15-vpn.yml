@@ -1,0 +1,77 @@
+name: ios15-vpn
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - "mobile/vpn/**"
+      - "mobile/*.go"
+      - ".github/workflows/ios15-vpn.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios15:
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build Yamabiko.xcframework (iOS 15.0+)
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          go get golang.org/x/mobile/bind@latest
+          "$(go env GOPATH)/bin/gomobile" init
+          "$(go env GOPATH)/bin/gomobile" bind -target=ios -iosversion=15.0 -o Yamabiko.xcframework ./mobile
+          du -sh Yamabiko.xcframework
+          git checkout -- go.mod go.sum
+      - name: Build YamabikoVPN IPA (iOS 15.0, unsigned)
+        working-directory: mobile/vpn
+        run: |
+          echo "Installing prebuilt xcodegen..."
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"
+          unzip -q -o "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+          xcodegen --version
+          echo "Installing prebuilt ldid..."
+          if [ "$(uname -m)" = "arm64" ]; then
+            LDID_ASSET="ldid_macosx_arm64"
+          else
+            LDID_ASSET="ldid_macosx_x86_64"
+          fi
+          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/latest/download/${LDID_ASSET}" -o "$RUNNER_TEMP/ldid"
+          chmod +x "$RUNNER_TEMP/ldid"
+          export PATH="$RUNNER_TEMP:$PATH"
+          which ldid
+          mkdir -p Frameworks
+          cp -R ../../Yamabiko.xcframework Frameworks/
+          xcodegen generate
+          xcodebuild -project YamabikoVPN.xcodeproj -scheme YamabikoVPN -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          APP="build/Build/Products/Release-iphoneos/YamabikoVPN.app"
+          echo "=== Info.plist MinimumOSVersion ==="
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+          echo "=== Tunnel Info.plist MinimumOSVersion ==="
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/PlugIns/YamabikoTunnel.appex/Info.plist"
+          sh pack.sh "$APP" yamabiko-vpn-ios15-unsigned.ipa
+          shasum -a 256 yamabiko-vpn-ios15-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yamabiko-vpn-ios15-unsigned
+          path: mobile/vpn/yamabiko-vpn-ios15-unsigned.ipa
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v313.05-ios15"
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" mobile/vpn/yamabiko-vpn-ios15-unsigned.ipa \
+            --title "yamabiko VPN 313.05 (iOS 15.0+ unsigned)" \
+            --notes "Built from chinahch/yamabiko (${GITHUB_SHA}) based on v313.05 with MinimumOSVersion=15.0 (NavigationView/HStack/TextEditor/Paste compatibility for iOS 15, TrollStore entitlements included via pack.sh). Supports UDP-mode Tsubasa nodes only (no FakeTCP on iOS)."

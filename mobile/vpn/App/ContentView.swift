@@ -26,7 +26,7 @@ struct ServiceView: View {
   @State private var editing = false
 
   var body: some View {
-    NavigationStack {
+    NavigationView {
       Form {
         Section {
           Toggle(isOn: Binding(get: { on }, set: { turn($0) })) {
@@ -54,12 +54,28 @@ struct ServiceView: View {
               }
               .disabled(model.busy)
             } else if model.active.isEmpty {
-              LabeledContent("In use") { Text("Direct") }
+              HStack {
+                Text("In use")
+                Spacer()
+                Text("Direct").foregroundStyle(.secondary)
+              }
             } else {
-              LabeledContent("In use", value: model.inUse)
+              HStack {
+                Text("In use")
+                Spacer()
+                Text(model.inUse).foregroundStyle(.secondary)
+              }
             }
-            LabeledContent("Sent", value: bytes(model.bytesUp))
-            LabeledContent("Received", value: bytes(model.bytesDown))
+            HStack {
+              Text("Sent")
+              Spacer()
+              Text(bytes(model.bytesUp)).foregroundStyle(.secondary)
+            }
+            HStack {
+              Text("Received")
+              Spacer()
+              Text(bytes(model.bytesDown)).foregroundStyle(.secondary)
+            }
           }
           if !model.lanes.isEmpty {
             Section("Lanes") {
@@ -116,13 +132,14 @@ struct ServiceView: View {
       .navigationTitle("yamabiko")
       .sheet(isPresented: $editing) { editor }
     }
+    .navigationViewStyle(.stack)
   }
 
   private var editor: some View {
-    NavigationStack {
+    NavigationView {
       TextEditor(text: $model.config)
         .font(.system(.footnote, design: .monospaced))
-        .autocorrectionDisabled()
+        .disableAutocorrection(true)
         .textInputAutocapitalization(.never)
         .padding(.horizontal, 8)
         .navigationTitle("Configuration")
@@ -136,6 +153,7 @@ struct ServiceView: View {
           }
         }
     }
+    .navigationViewStyle(.stack)
   }
 
   private var on: Bool {

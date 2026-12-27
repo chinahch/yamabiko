@@ -12,7 +12,7 @@ struct MachinesView: View {
   @State private var copied: String?
 
   var body: some View {
-    NavigationStack {
+    NavigationView {
       List {
         if let problem = model.problem {
           Section { Text(problem).font(.footnote).foregroundStyle(.red) }
@@ -62,6 +62,7 @@ struct MachinesView: View {
         }
       }
     }
+    .navigationViewStyle(.stack)
   }
 
   @ViewBuilder private var own: some View {
@@ -186,12 +187,12 @@ struct MachinesView: View {
 
   private func header(_ machine: Machine) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
-      Text(verbatim: machine.name).font(.title3.weight(.heavy)).foregroundStyle(Color.primary)
+      Text(verbatim: machine.name).font(.title3).fontWeight(.heavy).foregroundStyle(Color.primary)
       Text(verbatim: machine.about).font(.caption).foregroundStyle(.secondary).lineLimit(1)
       Spacer(minLength: 8)
       if let ms = machine.ms, ms > 0 {
         Text(verbatim: String(max(1, Int(ms.rounded()))))
-          .font(.title2.weight(.heavy)).monospacedDigit().foregroundStyle(Color.primary)
+          .font(.title2).fontWeight(.heavy).monospacedDigit().foregroundStyle(Color.primary)
         Text(verbatim: "ms").font(.caption).foregroundStyle(.secondary)
       }
     }
@@ -242,16 +243,18 @@ struct JoinView: View {
   }
 
   var body: some View {
-    NavigationStack {
+    NavigationView {
       Form {
         Section {
-          TextField("tsubasa-join:…", text: $line, axis: .vertical)
-            .lineLimit(3...8)
+          TextEditor(text: $line)
+            .frame(minHeight: 72)
             .font(.system(.footnote, design: .monospaced))
             .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-          PasteButton(payloadType: String.self) { given in
-            if let first = given.first { line = first }
+            .disableAutocorrection(true)
+          Button("Paste") {
+            if let text = UIPasteboard.general.string {
+              line = text
+            }
           }
         } footer: {
           Text("An invitation from one of your machines, or what somebody has shared with you.")
@@ -259,7 +262,7 @@ struct JoinView: View {
         Section("Name of this phone") {
           TextField("phone", text: $name)
             .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
+            .disableAutocorrection(true)
         }
         if let problem = model.problem {
           Section { Text(problem).font(.footnote).foregroundStyle(.red) }
@@ -281,6 +284,7 @@ struct JoinView: View {
         }
       }
     }
+    .navigationViewStyle(.stack)
     .interactiveDismissDisabled(joining)
   }
 

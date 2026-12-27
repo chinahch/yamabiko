@@ -12,7 +12,7 @@
 name: YamabikoVPN
 options:
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "15.0"
   createIntermediateGroups: true
   developmentLanguage: en
 settings:
