@@ -34,16 +34,18 @@ struct MachinesView: View {
       }
       .navigationTitle("Machines")
       .toolbar {
-        ToolbarItem(placement: .primaryAction) {
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
           Button {
             model.invitation = Invitation(line: "")
           } label: {
             Label("Join", systemImage: "plus")
           }
-        }
-        if model.network.state == "in" {
-          ToolbarItem(placement: .secondaryAction) {
-            Button("Leave network", role: .destructive) { leaving = true }
+          if model.network.state == "in" {
+            Menu {
+              Button("Leave network", role: .destructive) { leaving = true }
+            } label: {
+              Image(systemName: "ellipsis.circle")
+            }
           }
         }
       }

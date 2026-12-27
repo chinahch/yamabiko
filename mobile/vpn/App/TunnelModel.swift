@@ -165,18 +165,20 @@ final class TunnelModel: ObservableObject {
   /// where the person turned it off. (Asked of a configuration the system has not
   /// got yet, status .invalid, the system's call brings the application down.)
   private func sayWhy(_ manager: NETunnelProviderManager) {
-    manager.connection.fetchLastDisconnectError { [weak self] error in
-      guard let error = error as NSError? else { return }
-      let ended =
-        error.domain == NEVPNConnectionErrorDomain
-        && error.code == NEVPNConnectionError.pluginFailed.rawValue
-      let text =
-        ended
-        ? NSLocalizedString(
-          "The system ended the tunnel: most likely it took more memory than it may.", comment: "")
-        : error.localizedDescription
-      Task { @MainActor in
-        if self?.status == .disconnected { self?.problem = text }  // and not on again since
+    if #available(iOS 16.0, *) {
+      manager.connection.fetchLastDisconnectError { [weak self] error in
+        guard let error = error as NSError? else { return }
+        let ended =
+          error.domain == NEVPNConnectionErrorDomain
+          && error.code == NEVPNConnectionError.pluginFailed.rawValue
+        let text =
+          ended
+          ? NSLocalizedString(
+            "The system ended the tunnel: most likely it took more memory than it may.", comment: "")
+          : error.localizedDescription
+        Task { @MainActor in
+          if self?.status == .disconnected { self?.problem = text }  // and not on again since
+        }
       }
     }
   }
@@ -243,7 +245,7 @@ final class TunnelModel: ObservableObject {
   /// Makes a configuration from servers' links or a subscription's address, which
   /// is fetched, or from nothing, for a phone that has no server.
   private func makeConfig(from pasted: String) async -> Bool {
-    let home = Locale.current.region?.identifier ?? ""
+    let home = Locale.current.regionCode ?? ""
     let made = await Task.detached(priority: .userInitiated) { () -> (String, String?) in
       var error: NSError?
       let text = MobileFirstConfig(pasted, home, &error)
