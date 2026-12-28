@@ -99,8 +99,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     DispatchQueue.global(qos: .userInitiated).async {
       switch request.op {
       case "control":
-        completionHandler?(
-          MobileTunnelControl(request.method, request.target, request.body).data(using: .utf8))
+        let ans = MobileTunnelControl(request.method, request.target, request.body)
+        let status = ans?.status ?? 503
+        let body = ans?.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        completionHandler?(try? JSONEncoder().encode(TunnelAnswer(status: status, body: body)))
       case "logs":
         completionHandler?(MobileLogs().data(using: .utf8))
       default:
