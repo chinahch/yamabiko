@@ -70,8 +70,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v313.05-ios15"
+          TAG="v313.34-ios15"
           gh release delete "$TAG" --yes 2>/dev/null || true
           gh release create "$TAG" mobile/vpn/yamabiko-vpn-ios15-unsigned.ipa \
-            --title "yamabiko VPN 313.05 (iOS 15.0+ unsigned)" \
-            --notes "Built from chinahch/yamabiko (${GITHUB_SHA}) based on v313.05 with MinimumOSVersion=15.0 (NavigationView/HStack/TextEditor/Paste compatibility for iOS 15, TrollStore entitlements included via pack.sh). Supports UDP-mode Tsubasa nodes only (no FakeTCP on iOS)."
+            --title "yamabiko VPN 313.34 (iOS 15.0+ unsigned)" \
+            --notes "Built from chinahch/yamabiko (${GITHUB_SHA}) based on v313.34 with MinimumOSVersion=15.0 (NavigationView/HStack/TextEditor/Paste compatibility for iOS 15, TrollStore entitlements included via pack.sh). Supports UDP-mode Tsubasa nodes only (no FakeTCP on iOS)."
