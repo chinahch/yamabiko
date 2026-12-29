@@ -66,8 +66,9 @@ TSUBASA_PASSWORD='a long random secret' \
 ```
 
 The Windows archive has the panel, yamabiko and what they need: unpack it, open
-`yamabiko_gui.exe`, paste the link and press **Start service**. That is all;
-the rest of this section is for running it by hand.
+`yamabiko_gui.exe`, paste the link and press **Start service**. For a Linux
+desktop it is the archive that ends in `-panel`, with `yamabiko_gui` in it. That
+is all; the rest of this section is for running it by hand.
 
 A link is `tsubasa://PASSWORD@server.example:15300?obfs=tls&ip=10.9.0.0/24#home`:
 the password, with what is no letter or digit percent-encoded, the address and
@@ -93,6 +94,11 @@ exits    = ["home=server.example:15300"]
 tun-addr = "10.9.0.2/24"              # another on each of your devices
 control  = "unix:yamabiko.sock"       # for the panel: a file beside this one, no port
 
+[route]
+# Everything goes through the tunnel. A country's code here, "jp" say, keeps
+# that country's networks off it. Left out, this is "cn".
+domestic = "none"
+
 [fec]
 enabled = true
 
@@ -109,7 +115,9 @@ administrator rights, which creating the network adapter needs:
   `yamabiko.exe -config yamabiko.toml`, or with `-install` as well, once, to
   have it as a service that starts with Windows. One you built yourself needs
   `wintun.dll` from <https://www.wintun.net> beside it; the archive has it.
-- **Linux, FreeBSD:** `sudo yamabiko -config yamabiko.toml`
+- **Linux, FreeBSD:** `sudo yamabiko -config yamabiko.toml`, or on Linux with
+  `-install` as well, once, to have it as a service that starts with the system
+  (where systemd runs that).
 - **A router with OpenWrt**, for all devices behind it:
   [deploy/yamabiko-openwrt.md](deploy/yamabiko-openwrt.md)
 - **macOS:** `sudo yamabiko -config yamabiko.toml`, or with `-install` as
@@ -125,9 +133,9 @@ the speed.
 [When it is slow](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#when-it-is-slow)
 has the other causes.
 
-All traffic now goes through the tunnel, except domestic addresses, which stay
-on your ordinary connection (`route.domestic`), and names found to be
-served domestically (see *How names are sorted*). Without administrator rights,
+All traffic now goes through the tunnel. With a home country (`route.domestic`)
+its addresses stay on your ordinary connection, and so do names found to be
+served there (see *How names are sorted*). Without administrator rights,
 set `socks-listen = "127.0.0.1:1080"` and point applications at that proxy,
 which sends everything it is given through the tunnel. `mode = "adapter"`
 makes it the adapter again with that line left where it is. On Linux, let a UDP
@@ -137,9 +145,10 @@ faster: `sudo sysctl -w net.core.rmem_max=8388608` on the host, before it starts
 
 [Routing](docs/routing.md) says how to write what goes where.
 [`yamabiko.example.toml`](yamabiko.example.toml) lists every setting with
-comments; [deploy/yamabiko-windows.md](deploy/yamabiko-windows.md) and
-[deploy/yamabiko-macos.md](deploy/yamabiko-macos.md) have more on Windows
-and on a Mac, and `deploy/systemd/` a unit for Linux. The panel is built
+comments; [deploy/yamabiko-windows.md](deploy/yamabiko-windows.md),
+[deploy/yamabiko-macos.md](deploy/yamabiko-macos.md) and
+[deploy/yamabiko-linux.md](deploy/yamabiko-linux.md) have more on each
+system. The panel is built
 from `gui/`; see [gui/README.md](gui/README.md), which also has what a
 Mac needs to be told before it opens `Yamabiko.app`.
 
@@ -543,8 +552,8 @@ on that lane left by the new one.
   through the tunnel, rather than by whichever the local network hands out.
   On Linux this goes through systemd-resolved. Where resolved does not manage
   DNS and the machine has a resolver of its own, as a router has, that goes on
-  answering, and what it asks others is led into the tunnel; with neither, the
-  system's resolvers stay as they are and yamabiko says so when it starts. On
+  answering, and what it asks others is led into the tunnel; with neither, as on
+  many a desktop, what its programs ask is, but for root's. On
   Windows the adapter is given the lowest interface metric so that
   its resolvers are asked first, but Windows may still ask another adapter's
   when they do not answer.
