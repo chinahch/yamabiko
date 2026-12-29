@@ -31,7 +31,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       completionHandler(problem("the VPN configuration carries no yamabiko configuration"))
       return
     }
-    MobileSetMemoryLimit(memoryLimit())
     // The keys the application derived: deriving one here would take 64 MiB,
     // more than this process is allowed.
     if let keys = conf[Shared.keysKey] as? String, !keys.isEmpty {
@@ -223,16 +222,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   // MARK: small things
 
-  /// What the Go runtime is told to keep within, in megabytes. The system ends
-  /// this process the moment it passes its allowance, 50 MB on the versions
-  /// known, and leaves no report of it: to the person the VPN has turned itself
-  /// off. So the core gets what is left of that now, less what it goes over its
-  /// limit by for a moment (2 MB) and what the rest of the process grows by.
-  private func memoryLimit() -> Int {
-    let left = Int(os_proc_available_memory()) >> 20  // zero where the system does not say
-    return left == 0 ? 34 : max(left - 4, 16)
-  }
-
   /// Where the core keeps what its probes found, between runs.
   private func stateDirectory() -> String {
     guard
@@ -283,6 +272,8 @@ private final class Adapter: NSObject, MobilePacketFlowProtocol {
   func changeSettings(_ settings: String?) {
     if let settings { change?(settings) }
   }
+
+  func memoryLeft() -> Int64 { Int64(os_proc_available_memory()) }
 
   func writePacket(_ packet: Data?) {
     guard let packet, !packet.isEmpty, let flow else { return }
