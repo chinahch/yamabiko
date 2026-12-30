@@ -134,9 +134,7 @@ func ProbeNodeURL(ctx context.Context, configText, nodeName, rawURL string) (int
 		Hellos:           &hellos,
 		Sites:            &sites,
 		Also:             n.Ways(),
-		Transport:        relayTransportForYamabiko(n.Transport),
-		StreamSendBuffer: 64 * 1024,
-		StreamSendTotal:  256 * 1024,
+		Transport:  relayTransportForYamabiko(n.Transport),
 	}
 	if n.Look != "" {
 		pcfg.Look = n.Look
