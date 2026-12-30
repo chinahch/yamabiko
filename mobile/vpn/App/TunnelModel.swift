@@ -622,18 +622,32 @@ final class TunnelModel: ObservableObject {
       }
       let cfg = URLSessionConfiguration.ephemeral
       cfg.timeoutIntervalForRequest = 5
-      cfg.timeoutIntervalForResource = 5
+      cfg.timeoutIntervalForResource = 10
+      cfg.httpMaximumConnectionsPerHost = 1
       cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
       let session = URLSession(configuration: cfg)
       defer { session.invalidateAndCancel() }
-      var req = URLRequest(url: url)
-      req.httpMethod = "GET"
-      req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-      let t0 = Date()
+      var req1 = URLRequest(url: url)
+      req1.httpMethod = "GET"
+      req1.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+      req1.setValue("keep-alive", forHTTPHeaderField: "Connection")
+      var req2 = URLRequest(url: url)
+      req2.httpMethod = "GET"
+      req2.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+      req2.setValue("keep-alive", forHTTPHeaderField: "Connection")
       do {
-        let (_, response) = try await session.data(for: req)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code >= 200 && code < 400 {
+        // Request #1: warm up TUN DNS (names desk) and TCP handshake.
+        let (_, response1) = try await session.data(for: req1)
+        let code1 = (response1 as? HTTPURLResponse)?.statusCode ?? 0
+        guard code1 >= 200 && code1 < 400 else {
+          probeResults[name] = ProbeResult(ok: false, rttMs: 0)
+          return
+        }
+        // Request #2: measure true 1x end-to-end RTT on the reused socket.
+        let t0 = Date()
+        let (_, response2) = try await session.data(for: req2)
+        let code2 = (response2 as? HTTPURLResponse)?.statusCode ?? 0
+        if code2 >= 200 && code2 < 400 {
           let ms = max(Int64(1), Int64((Date().timeIntervalSince(t0) * 1000.0).rounded()))
           probeResults[name] = ProbeResult(ok: true, rttMs: ms)
         } else {

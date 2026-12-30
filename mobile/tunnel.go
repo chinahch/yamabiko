@@ -289,7 +289,7 @@ func FirstConfig(pasted, home string) (string, error) {
 // http://cp.cloudflare.com/generate_204) through the named node in config,
 // returning JSON {"ok":bool,"rtt_ms":int64,"error":string}.
 func ProbeNodeURL(config, nodeName, testURL string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	type result struct {
 		OK    bool   `json:"ok"`

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,8 +17,13 @@ import (
 )
 
 func TestProbeNodeURL(t *testing.T) {
-	// Local HTTP 204 target.
+	// Local HTTP 204 target recording requests to verify keep-alive reuse.
+	var mu sync.Mutex
+	var remoteAddrs []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		remoteAddrs = append(remoteAddrs, r.RemoteAddr)
+		mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer ts.Close()
@@ -59,7 +65,16 @@ func TestProbeNodeURL(t *testing.T) {
 	if rtt < 1 {
 		t.Fatalf("expected rtt >= 1ms, got %d", rtt)
 	}
-	t.Logf("ProbeNodeURL succeeded: %d ms", rtt)
+	mu.Lock()
+	addrs := append([]string(nil), remoteAddrs...)
+	mu.Unlock()
+	if len(addrs) != 2 {
+		t.Fatalf("expected 2 requests (warm-up + measured), got %d: %v", len(addrs), addrs)
+	}
+	if addrs[0] != addrs[1] {
+		t.Fatalf("expected keep-alive TCP connection reuse, got %v", addrs)
+	}
+	t.Logf("ProbeNodeURL succeeded: %d ms (reused %s)", rtt, addrs[0])
 
 	// Closed local port should return an error promptly.
 	deadPC, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})

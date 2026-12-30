@@ -161,8 +161,12 @@ func ProbeNodeURL(ctx context.Context, configText, nodeName, rawURL string) (int
 		cli = relay.NewPacketClient(app, []*net.UDPAddr{udpAddr}, pcfg, 0)
 	}
 
+	var transport *http.Transport
 	runCtx, cancel := context.WithCancel(ctx)
 	defer func() {
+		if transport != nil {
+			transport.CloseIdleConnections()
+		}
 		cancel()
 		_ = app.Close()
 		cli.Wait()
@@ -175,30 +179,52 @@ func ProbeNodeURL(ctx context.Context, configText, nodeName, rawURL string) (int
 		return 0, errors.New("server does not support streams for URL test")
 	}
 
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DisableKeepAlives: true,
-			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-				return cli.OpenStream(targetAddr)
-			},
+	transport = &http.Transport{
+		DisableKeepAlives:   false,
+		MaxIdleConns:        2,
+		MaxIdleConnsPerHost: 2,
+		ForceAttemptHTTP2:   false,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return cli.OpenStream(targetAddr)
 		},
 	}
-	req, err := http.NewRequestWithContext(runCtx, http.MethodGet, testURL, nil)
+	httpClient := &http.Client{Transport: transport}
+
+	// Request #1: warm up DNS, TCP handshake, and any landing proxy handshake
+	// so the measured RTT below matches NekoBox/Shadowrocket/Mihomo keep-alive RTT.
+	req1, err := http.NewRequestWithContext(runCtx, http.MethodGet, testURL, nil)
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("User-Agent", "Yamabiko/1.0")
+	req1.Header.Set("User-Agent", "Yamabiko/1.0")
+	req1.Header.Set("Connection", "keep-alive")
+	resp1, err := httpClient.Do(req1)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.Copy(io.Discard, resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode < 200 || resp1.StatusCode >= 400 {
+		return 0, fmt.Errorf("unexpected HTTP status %d", resp1.StatusCode)
+	}
+
+	// Request #2: measure true 1x end-to-end RTT over the reused TCP connection.
+	req2, err := http.NewRequestWithContext(runCtx, http.MethodGet, testURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	req2.Header.Set("User-Agent", "Yamabiko/1.0")
 
 	t0 := time.Now()
-	resp, err := httpClient.Do(req)
+	resp2, err := httpClient.Do(req2)
 	if err != nil {
 		return 0, err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp2.Body)
+	_ = resp2.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		return 0, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	if resp2.StatusCode < 200 || resp2.StatusCode >= 400 {
+		return 0, fmt.Errorf("unexpected HTTP status %d", resp2.StatusCode)
 	}
 	rtt := time.Since(t0).Milliseconds()
 	if rtt < 1 {
