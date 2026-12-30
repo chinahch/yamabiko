@@ -21,6 +21,33 @@ struct SavedSubscription: Identifiable, Codable, Equatable {
   var updatedAt: Date?
 }
 
+/// A node parsed from the local TOML config so nodes are visible and selectable
+/// even before the tunnel starts.
+struct NodeEntry: Identifiable, Equatable {
+  let name: String
+  let server: String
+  let transport: String
+  let look: String
+  let isActive: Bool
+  var id: String { name }
+}
+
+/// Latency probe result for a node from GET /nodes.
+struct ProbeResult: Equatable {
+  let ok: Bool
+  let rttMs: Int64
+}
+
+/// Live telemetry for the active server session from GET /status.
+struct ActiveTelemetry: Equatable {
+  let rttMs: Int64
+  let loss: Double
+  let connections: Int
+  let score: Int?
+  let activePaths: Int
+  let totalPaths: Int
+}
+
 /// The VPN configuration the system keeps for this application, the
 /// configuration text behind it, and what the running tunnel says of itself.
 /// The tunnel runs in the extension's process: it is asked through provider
@@ -40,6 +67,15 @@ final class TunnelModel: ObservableObject {
   @Published private(set) var lanes: [Lane] = []
   @Published private(set) var bytesUp: Int64 = 0
   @Published private(set) var bytesDown: Int64 = 0
+  @Published private(set) var speedUp: Int64 = 0
+  @Published private(set) var speedDown: Int64 = 0
+  @Published private(set) var speedHistoryDown: [Double] = Array(repeating: 0, count: 24)
+  @Published private(set) var speedHistoryUp: [Double] = Array(repeating: 0, count: 24)
+  @Published private(set) var connectedSince: Date?
+  @Published private(set) var telemetry: ActiveTelemetry?
+  @Published private(set) var parsedNodes: [NodeEntry] = []
+  @Published private(set) var probeResults: [String: ProbeResult] = [:]
+  @Published private(set) var probingNodes = false
   @Published private(set) var log: [String] = []
   @Published private(set) var network = Mesh(state: "none")
   @Published private(set) var things: [String: [Thing]] = [:]  // by the machine's name
@@ -50,12 +86,14 @@ final class TunnelModel: ObservableObject {
 
   private let subscriptionsKey = "yamabiko.subscriptions.v1"
   private let activeSubscriptionKey = "yamabiko.activeSubscriptionID.v1"
+  private let historyCount = 24
 
   private var manager: NETunnelProviderManager?
   private var observer: NSObjectProtocol?
   private var watching: [Task<Void, Never>] = []
   private var heard = false  // the extension has answered since it was connected
   private var asked: [String: Date] = [:]  // when each machine was asked what there is on it
+  private var lastBytesSample: (up: Int64, down: Int64, time: Date)?
 
   var version: String { MobileVersion() }
   var connected: Bool { status == .connected }
@@ -80,6 +118,32 @@ final class TunnelModel: ObservableObject {
     return exit(at: String(machine)) ?? active
   }
 
+  /// The currently selected node name whether connected or disconnected.
+  var selectedNodeName: String {
+    if connected { return inUse }
+    if let activeNode = parsedNodes.first(where: { $0.isActive }) { return activeNode.name }
+    return parsedNodes.first?.name ?? ""
+  }
+
+  /// Combined node list for display on the Home screen.
+  var displayNodes: [NodeEntry] {
+    let byName = Dictionary(parsedNodes.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+    if connected && !exits.isEmpty {
+      let current = inUse
+      return exits.map { name in
+        let meta = byName[name]
+        return NodeEntry(
+          name: name,
+          server: meta?.server ?? "",
+          transport: meta?.transport ?? "",
+          look: meta?.look ?? "",
+          isActive: name == current
+        )
+      }
+    }
+    return parsedNodes
+  }
+
   // MARK: the configuration text
 
   private var configFile: URL? {
@@ -90,6 +154,7 @@ final class TunnelModel: ObservableObject {
   /// Keeps the configuration text for the next launch, in a file only this
   /// application can read, and not while the phone is locked.
   func save() {
+    parseNodesFromConfig()
     guard let file = configFile else { return }
     do {
       try FileManager.default.createDirectory(
@@ -100,6 +165,254 @@ final class TunnelModel: ObservableObject {
     }
   }
 
+  /// Lightweight parser for yamabiko TOML formats (`nodes = [...]`, `exits = [...]`,
+  /// or single `server = "..."`) so the app can render selectable nodes offline.
+  func parseNodesFromConfig() {
+    let text = config
+    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      parsedNodes = []
+      return
+    }
+    let activeName = extractTOMLString(from: text, key: "active") ?? ""
+    let defaultTransport = extractTOMLString(from: text, key: "transport") ?? "udp"
+    let defaultLook = extractTOMLString(from: text, key: "look") ?? ""
+
+    var result: [NodeEntry] = []
+    let nodeURIs = extractTOMLStringArray(from: text, key: "nodes")
+    if !nodeURIs.isEmpty {
+      for uri in nodeURIs {
+        if let entry = parseNodeURI(uri, defaultTransport: defaultTransport, defaultLook: defaultLook, activeName: activeName) {
+          result.append(entry)
+        }
+      }
+    } else {
+      let exitSpecs = extractTOMLStringArray(from: text, key: "exits")
+      if !exitSpecs.isEmpty {
+        for spec in exitSpecs {
+          guard let eq = spec.firstIndex(of: "=") else { continue }
+          let name = spec[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+          let server = spec[spec.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
+          guard !name.isEmpty, !server.isEmpty else { continue }
+          result.append(
+            NodeEntry(
+              name: name,
+              server: server,
+              transport: defaultTransport,
+              look: defaultLook,
+              isActive: name == activeName
+            ))
+        }
+      } else if let server = extractTOMLString(from: text, key: "server"), !server.isEmpty {
+        result.append(
+          NodeEntry(
+            name: server,
+            server: server,
+            transport: defaultTransport,
+            look: defaultLook,
+            isActive: true
+          ))
+      }
+    }
+
+    if !result.isEmpty && !result.contains(where: { $0.isActive }) {
+      let first = result[0]
+      result[0] = NodeEntry(
+        name: first.name,
+        server: first.server,
+        transport: first.transport,
+        look: first.look,
+        isActive: true
+      )
+    }
+    parsedNodes = result
+  }
+
+  private func parseNodeURI(
+    _ raw: String, defaultTransport: String, defaultLook: String, activeName: String
+  ) -> NodeEntry? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    var withoutFragment = trimmed
+    var name = ""
+    if let hash = trimmed.firstIndex(of: "#") {
+      withoutFragment = String(trimmed[..<hash])
+      let frag = String(trimmed[trimmed.index(after: hash)...])
+      name = frag.removingPercentEncoding ?? frag
+    }
+    var server = ""
+    var transport = defaultTransport
+    var look = defaultLook
+    if let comps = URLComponents(string: withoutFragment) {
+      if let host = comps.host, !host.isEmpty {
+        let displayHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        server = comps.port.map { "\(displayHost):\($0)" } ?? displayHost
+      }
+      if let items = comps.queryItems {
+        for item in items {
+          let val = item.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          if val.isEmpty { continue }
+          switch item.name.lowercased() {
+          case "transport": transport = val
+          case "look": look = val
+          default: break
+          }
+        }
+      }
+    } else if let range = withoutFragment.range(of: "://") {
+      let rest = withoutFragment[range.upperBound...]
+      let hostPort = rest.split(separator: "?", maxSplits: 1).first ?? rest
+      server = String(hostPort.split(separator: "/", maxSplits: 1).first ?? hostPort)
+    }
+    if name.isEmpty { name = server }
+    guard !name.isEmpty else { return nil }
+    return NodeEntry(
+      name: name,
+      server: server,
+      transport: transport,
+      look: look,
+      isActive: !activeName.isEmpty && name == activeName
+    )
+  }
+
+  private func extractTOMLString(from text: String, key: String) -> String? {
+    var inSection = false
+    for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+      let line = rawLine.trimmingCharacters(in: .whitespaces)
+      if line.hasPrefix("[") && !line.hasPrefix("[[") {
+        inSection = true
+        continue
+      }
+      if line.hasPrefix("[[") {
+        inSection = true
+        continue
+      }
+      if inSection || line.isEmpty || line.hasPrefix("#") { continue }
+      guard let eq = line.firstIndex(of: "=") else { continue }
+      let k = line[..<eq].trimmingCharacters(in: .whitespaces)
+      guard k == key else { continue }
+      let rhs = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+      return unquoteTOML(rhs)
+    }
+    return nil
+  }
+
+  private func extractTOMLStringArray(from text: String, key: String) -> [String] {
+    let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    var inSection = false
+    var collecting = false
+    var buffer = ""
+    for rawLine in lines {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+      if !collecting {
+        if trimmed.hasPrefix("[") {
+          inSection = true
+          continue
+        }
+        if inSection || trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+        guard let eq = trimmed.firstIndex(of: "=") else { continue }
+        let k = trimmed[..<eq].trimmingCharacters(in: .whitespaces)
+        guard k == key else { continue }
+        let rhs = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+        guard rhs.hasPrefix("[") else { continue }
+        buffer = rhs
+        if rhs.contains("]") {
+          break
+        }
+        collecting = true
+      } else {
+        buffer.append("\n")
+        buffer.append(trimmed)
+        if trimmed.contains("]") {
+          break
+        }
+      }
+    }
+    guard let start = buffer.firstIndex(of: "["),
+      let end = buffer.lastIndex(of: "]"),
+      start < end
+    else { return [] }
+    let inner = buffer[buffer.index(after: start)..<end]
+    var items: [String] = []
+    var current = ""
+    var quote: Character?
+    var escape = false
+    for ch in inner {
+      if let q = quote {
+        if escape {
+          current.append(ch)
+          escape = false
+        } else if ch == "\\" && q == "\"" {
+          escape = true
+        } else if ch == q {
+          items.append(current)
+          current = ""
+          quote = nil
+        } else {
+          current.append(ch)
+        }
+      } else {
+        if ch == "\"" || ch == "'" {
+          quote = ch
+          current = ""
+        } else if ch == "#" {
+          // wait for newline comment end
+          continue
+        }
+      }
+    }
+    return items
+  }
+
+  private func unquoteTOML(_ raw: String) -> String {
+    if raw.hasPrefix("\"") {
+      var out = ""
+      var escape = false
+      for ch in raw.dropFirst() {
+        if escape {
+          out.append(ch)
+          escape = false
+        } else if ch == "\\" {
+          escape = true
+        } else if ch == "\"" {
+          break
+        } else {
+          out.append(ch)
+        }
+      }
+      return out
+    }
+    if raw.hasPrefix("'") {
+      if let end = raw.dropFirst().firstIndex(of: "'") {
+        return String(raw[raw.index(after: raw.startIndex)..<end])
+      }
+    }
+    return raw.split(separator: "#", maxSplits: 1).first.map {
+      $0.trimmingCharacters(in: .whitespaces)
+    } ?? raw
+  }
+
+  private func updateActiveInTOML(_ text: String, to name: String) -> String {
+    let escapedName = name.replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "\"", with: "\\\"")
+    let lineToWrite = "active = \"\(escapedName)\""
+    var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    var inSection = false
+    for i in lines.indices {
+      let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+      if trimmed.hasPrefix("[") {
+        inSection = true
+      }
+      if !inSection, let eq = trimmed.firstIndex(of: "=") {
+        let k = trimmed[..<eq].trimmingCharacters(in: .whitespaces)
+        if k == "active" {
+          lines[i] = lineToWrite
+          return lines.joined(separator: "\n")
+        }
+      }
+    }
+    return lineToWrite + "\n" + text
+  }
+
   // MARK: the VPN configuration
 
   /// Reads what was kept, and the VPN configuration if the system has one.
@@ -108,6 +421,7 @@ final class TunnelModel: ObservableObject {
     if let file = configFile, let text = try? String(contentsOf: file, encoding: .utf8) {
       config = text
     }
+    parseNodesFromConfig()
     do {
       let all = try await NETunnelProviderManager.loadAllFromPreferences()
       manager = all.first
@@ -135,6 +449,9 @@ final class TunnelModel: ObservableObject {
     watching.forEach { $0.cancel() }
     watching = []
     if status == .connected {
+      if connectedSince == nil {
+        connectedSince = manager.connection.connectedDate ?? Date()
+      }
       heard = false
       // Each question says which answer it has, and is answered once there is
       // another: nothing is asked while nothing changes.
@@ -154,6 +471,13 @@ final class TunnelModel: ObservableObject {
       exits = []
       linked = [:]
       lanes = []
+      telemetry = nil
+      speedUp = 0
+      speedDown = 0
+      speedHistoryDown = Array(repeating: 0, count: historyCount)
+      speedHistoryUp = Array(repeating: 0, count: historyCount)
+      connectedSince = nil
+      lastBytesSample = nil
       network = Mesh(state: "none")
       things = [:]
       asked = [:]
@@ -225,7 +549,7 @@ final class TunnelModel: ObservableObject {
       proto.serverAddress = "yamabiko"  // shown in Settings; the servers are in the configuration
       proto.providerConfiguration = [Shared.configKey: text, Shared.keysKey: derived.0]
       manager.protocolConfiguration = proto
-      manager.localizedDescription = "yamabiko"
+      manager.localizedDescription = "Yamabiko"
       manager.isEnabled = true
       try await manager.saveToPreferences()
       try await manager.loadFromPreferences()  // the system's copy is the one that can be started
@@ -239,6 +563,70 @@ final class TunnelModel: ObservableObject {
 
   func disconnect() {
     manager?.connection.stopVPNTunnel()
+  }
+
+  func clearLog() {
+    log = []
+  }
+
+  // MARK: node selection & latency probing
+
+  /// Selects a node both while connected (seamless switch) and while disconnected
+  /// (persisted to config for the next start).
+  func selectNode(_ name: String) async {
+    if connected {
+      await move(to: name)
+      return
+    }
+    guard !busy else { return }
+    busy = true
+    defer { busy = false }
+    problem = nil
+    save()
+    guard let file = configFile else { return }
+    let path = file.path
+    let target = "/switch?exit=" + escaped(name)
+    let answer = await Task.detached(priority: .userInitiated) { () -> (Int, String)? in
+      guard let ans = MobileSettings(path, "POST", target, "") else { return nil }
+      let body = ans.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+      return (Int(ans.status), body)
+    }.value
+    if let answer, answer.0 == 200 || answer.0 == 202,
+      let updated = try? String(contentsOf: file, encoding: .utf8)
+    {
+      config = updated
+      parseNodesFromConfig()
+    } else {
+      config = updateActiveInTOML(config, to: name)
+      save()
+    }
+  }
+
+  /// Probes all configured nodes using the core's GET /nodes endpoint in the app process.
+  func probeAllNodes() async {
+    guard !probingNodes, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    probingNodes = true
+    defer { probingNodes = false }
+    save()
+    guard let file = configFile else { return }
+    let path = file.path
+    let data = await Task.detached(priority: .userInitiated) { () -> Data? in
+      guard let ans = MobileSettings(path, "GET", "/nodes", ""),
+        ans.status == 200
+      else { return nil }
+      return ans.body
+    }.value
+    guard let data,
+      let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+    else { return }
+    var results: [String: ProbeResult] = [:]
+    for item in items {
+      guard let name = item["name"] as? String, !name.isEmpty else { continue }
+      let ok = item["ok"] as? Bool ?? false
+      let rtt = (item["rtt_ms"] as? NSNumber)?.int64Value ?? 0
+      results[name] = ProbeResult(ok: ok, rttMs: rtt)
+    }
+    probeResults = results
   }
 
   // MARK: subscriptions
@@ -338,6 +726,7 @@ final class TunnelModel: ObservableObject {
     if activeSubscriptionID == sub.id {
       activeSubscriptionID = nil
       config = ""
+      probeResults = [:]
       save()
       if status == .connected || status == .connecting || status == .reasserting {
         disconnect()
@@ -525,8 +914,67 @@ final class TunnelModel: ObservableObject {
     heard = true
     silent = false
     let stats = json["stats"] as? [String: Any] ?? [:]
-    bytesUp = (stats["bytes_up"] as? NSNumber)?.int64Value ?? 0
-    bytesDown = (stats["bytes_down"] as? NSNumber)?.int64Value ?? 0
+    let newUp = (stats["bytes_up"] as? NSNumber)?.int64Value ?? 0
+    let newDown = (stats["bytes_down"] as? NSNumber)?.int64Value ?? 0
+    let now = Date()
+    if let last = lastBytesSample {
+      let dt = now.timeIntervalSince(last.time)
+      if dt >= 0.4 {
+        let dUp = max(0, newUp - last.up)
+        let dDown = max(0, newDown - last.down)
+        speedUp = Int64(Double(dUp) / dt)
+        speedDown = Int64(Double(dDown) / dt)
+        speedHistoryDown.append(Double(speedDown))
+        if speedHistoryDown.count > historyCount { speedHistoryDown.removeFirst() }
+        speedHistoryUp.append(Double(speedUp))
+        if speedHistoryUp.count > historyCount { speedHistoryUp.removeFirst() }
+        lastBytesSample = (up: newUp, down: newDown, time: now)
+      }
+    } else {
+      lastBytesSample = (up: newUp, down: newDown, time: now)
+    }
+    bytesUp = newUp
+    bytesDown = newDown
+
+    if let servers = json["servers"] as? [[String: Any]], !servers.isEmpty {
+      let match =
+        servers.first(where: { ($0["in_use"] as? Bool) == true })
+        ?? servers.first(where: { ($0["name"] as? String) == active })
+        ?? servers.first
+      if let s = match {
+        let rtt = (s["rtt_ms"] as? NSNumber)?.int64Value ?? 0
+        let loss = (s["loss"] as? NSNumber)?.doubleValue ?? 0
+        let conns = (s["connections"] as? NSNumber)?.intValue ?? 0
+        let score = (s["score"] as? NSNumber)?.intValue
+        let paths = s["paths"] as? [[String: Any]] ?? []
+        let activePaths = paths.filter {
+          ($0["active"] as? Bool) == true && ($0["dead"] as? Bool) != true
+        }.count
+        telemetry = ActiveTelemetry(
+          rttMs: rtt,
+          loss: loss,
+          connections: conns,
+          score: score,
+          activePaths: activePaths,
+          totalPaths: paths.count
+        )
+      }
+    } else if let paths = json["paths"] as? [[String: Any]], !paths.isEmpty {
+      let activePaths = paths.filter {
+        ($0["active"] as? Bool) == true && ($0["dead"] as? Bool) != true
+      }.count
+      let bestRTT = paths.compactMap { ($0["rtt_ms"] as? NSNumber)?.int64Value }.filter { $0 > 0 }.min() ?? 0
+      let loss = paths.compactMap { ($0["loss"] as? NSNumber)?.doubleValue }.first ?? 0
+      telemetry = ActiveTelemetry(
+        rttMs: bestRTT,
+        loss: loss,
+        connections: 0,
+        score: (json["score"] as? NSNumber)?.intValue,
+        activePaths: activePaths,
+        totalPaths: paths.count
+      )
+    }
+
     lanes = (json["lanes"] as? [[String: Any]] ?? []).map {
       Lane(
         name: $0["name"] as? String ?? "", exit: $0["exit"] as? String ?? "",

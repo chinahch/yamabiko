@@ -21,6 +21,47 @@ cp -R "$1" "$work/Payload/"
 app=$work/Payload/$(basename "$1")
 team=TROLLTROLL # nobody's, and what TrollStore writes for it
 
+# Copy explicit uncompressed opaque RGB icon PNGs directly into the bundle root
+# and drop CFBundleIconName so iOS 15 SpringBoard/TrollStore never fails decoding
+# an Assets.car compiled by newer Xcode toolchains.
+iconset="$here/App/Assets.xcassets/AppIcon.appiconset"
+cp "$iconset/icon-iphone-60@2x.png" "$app/AppIcon60x60@2x.png"
+cp "$iconset/icon-iphone-60@3x.png" "$app/AppIcon60x60@3x.png"
+cp "$iconset/icon-iphone-40@2x.png" "$app/AppIcon40x40@2x.png"
+cp "$iconset/icon-iphone-40@3x.png" "$app/AppIcon40x40@3x.png"
+cp "$iconset/icon-iphone-29@2x.png" "$app/AppIcon29x29@2x.png"
+cp "$iconset/icon-iphone-29@3x.png" "$app/AppIcon29x29@3x.png"
+cp "$iconset/icon-ipad-76@1x.png" "$app/AppIcon76x76~ipad.png"
+cp "$iconset/icon-ipad-76@2x.png" "$app/AppIcon76x76@2x~ipad.png"
+cp "$iconset/icon-ipad-83.5@2x.png" "$app/AppIcon83.5x83.5@2x~ipad.png"
+
+for req in AppIcon60x60@2x.png AppIcon60x60@3x.png; do
+  [ -f "$app/$req" ] || { echo "missing required icon $app/$req" >&2; exit 1; }
+done
+
+plist="$app/Info.plist"
+for key in :CFBundleIcons :CFBundleIcons~ipad :CFBundleIconFiles :CFBundleIconName; do
+  /usr/libexec/PlistBuddy -c "Delete $key" "$plist" >/dev/null 2>&1 || true
+done
+/usr/libexec/PlistBuddy \
+  -c "Add :CFBundleIcons dict" \
+  -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" \
+  -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" \
+  -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" \
+  -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:1 string AppIcon40x40" \
+  -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:2 string AppIcon29x29" \
+  -c "Add :CFBundleIcons~ipad dict" \
+  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon dict" \
+  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles array" \
+  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon76x76" \
+  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:1 string AppIcon83.5x83.5" \
+  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:2 string AppIcon60x60" \
+  -c "Add :CFBundleIconFiles array" \
+  -c "Add :CFBundleIconFiles:0 string AppIcon60x60@3x.png" \
+  -c "Add :CFBundleIconFiles:1 string AppIcon60x60@2x.png" \
+  -c "Add :CFBundleIconFiles:2 string AppIcon76x76@2x~ipad.png" \
+  "$plist"
+
 entitle() { # entitle FILE BUNDLE
   id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$2/Info.plist")
   bin=$2/$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$2/Info.plist")

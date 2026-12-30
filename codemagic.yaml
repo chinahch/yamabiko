@@ -71,6 +71,21 @@ workflows:
           echo "=== Tunnel Info.plist MinimumOSVersion ==="
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/PlugIns/YamabikoTunnel.appex/Info.plist"
           sh pack.sh "$APP" yamabiko-vpn-ios15-unsigned.ipa
+          echo "=== Verifying packed IPA icons and Info.plist ==="
+          unzip -p yamabiko-vpn-ios15-unsigned.ipa Payload/YamabikoVPN.app/Info.plist > /tmp/packed-info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" /tmp/packed-info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIconFiles" /tmp/packed-info.plist
+          if /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName" /tmp/packed-info.plist >/dev/null 2>&1; then
+            echo "ERROR: CFBundleIconName must not be present for iOS 15 compatibility" >&2
+            exit 1
+          fi
+          if /usr/libexec/PlistBuddy -c "Print :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconName" /tmp/packed-info.plist >/dev/null 2>&1; then
+            echo "ERROR: CFBundleIconName~ipad must not be present for iOS 15 compatibility" >&2
+            exit 1
+          fi
+          unzip -l yamabiko-vpn-ios15-unsigned.ipa | grep -F "Payload/YamabikoVPN.app/AppIcon60x60@2x.png"
+          unzip -l yamabiko-vpn-ios15-unsigned.ipa | grep -F "Payload/YamabikoVPN.app/AppIcon60x60@3x.png"
+          rm -f /tmp/packed-info.plist
           shasum -a 256 yamabiko-vpn-ios15-unsigned.ipa
     artifacts:
       - mobile/vpn/yamabiko-vpn-ios15-unsigned.ipa

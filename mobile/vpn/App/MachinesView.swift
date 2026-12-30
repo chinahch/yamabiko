@@ -13,23 +13,70 @@ struct MachinesView: View {
 
   var body: some View {
     NavigationView {
-      List {
-        if let problem = model.problem {
-          Section { Text(problem).font(.footnote).foregroundStyle(.red) }
-        }
-        if model.connected {
-          own
-          ForEach(model.network.shared ?? []) { share in
-            shared(share)
+      ZStack {
+        BrandTheme.background.ignoresSafeArea()
+        ScrollView {
+          VStack(spacing: 16) {
+            if let problem = model.problem {
+              HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                  .foregroundColor(BrandTheme.danger)
+                Text(verbatim: problem)
+                  .font(.system(size: 13))
+                  .foregroundColor(BrandTheme.danger)
+                Spacer(minLength: 0)
+              }
+              .padding(12)
+              .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                  .fill(BrandTheme.danger.opacity(0.10))
+              )
+            }
+
+            if model.connected {
+              own
+              ForEach(model.network.shared ?? []) { share in
+                shared(share)
+              }
+            } else {
+              SurfaceCard {
+                VStack(spacing: 12) {
+                  ZStack {
+                    Circle()
+                      .fill(BrandTheme.accent.opacity(0.14))
+                      .frame(width: 52, height: 52)
+                    Image(systemName: "network")
+                      .font(.system(size: 22, weight: .semibold))
+                      .foregroundColor(BrandTheme.accent)
+                  }
+                  Text("The tunnel is off.")
+                    .font(.system(size: 16, weight: .semibold))
+                  Text("To add this phone, scan the code on another machine with the camera, or tap + and paste its line.")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                  Button {
+                    BrandTheme.hapticTap()
+                    Task { await model.connect() }
+                  } label: {
+                    Text("Turn it on")
+                      .font(.system(size: 14, weight: .semibold))
+                      .foregroundColor(.white)
+                      .padding(.horizontal, 22)
+                      .padding(.vertical, 10)
+                      .background(Capsule().fill(BrandTheme.accent))
+                  }
+                  .disabled(model.busy || model.config.isEmpty || model.changing)
+                  .opacity((model.busy || model.config.isEmpty || model.changing) ? 0.5 : 1)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+              }
+            }
           }
-        } else {
-          Section {
-            Text("The tunnel is off.").foregroundStyle(.secondary)
-            Button("Turn it on") { Task { await model.connect() } }
-              .disabled(model.busy || model.config.isEmpty || model.changing)
-          } footer: {
-            Text("To add this phone, scan the code on another machine with the camera, or tap + and paste its line.")
-          }
+          .padding(.horizontal, 16)
+          .padding(.top, 8)
+          .padding(.bottom, 24)
         }
       }
       .navigationTitle("Machines")
@@ -38,13 +85,17 @@ struct MachinesView: View {
           Button {
             model.invitation = Invitation(line: "")
           } label: {
-            Label("Join", systemImage: "plus")
+            Image(systemName: "plus.circle.fill")
+              .font(.system(size: 18, weight: .semibold))
+              .foregroundColor(BrandTheme.accent)
           }
+          .accessibilityLabel(Text("Join"))
           if model.network.state == "in" {
             Menu {
               Button("Leave network", role: .destructive) { leaving = true }
             } label: {
               Image(systemName: "ellipsis.circle")
+                .foregroundColor(.primary)
             }
           }
         }
@@ -56,11 +107,8 @@ struct MachinesView: View {
       }
       .safeAreaInset(edge: .bottom) {
         if let copied {
-          Text("Copied: \(copied)")
-            .font(.footnote)
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(.thinMaterial, in: Capsule())
-            .padding(.bottom, 8)
+          ToastBanner(message: String(format: NSLocalizedString("Copied: %@", comment: ""), copied))
+            .padding(.bottom, 10)
         }
       }
     }
@@ -70,53 +118,183 @@ struct MachinesView: View {
   @ViewBuilder private var own: some View {
     switch model.network.state {
     case "in":
-      ForEach(model.network.machines) { machine in
-        section(machine)
-      }
       if model.network.machines.isEmpty {
-        Section { Text("No other machines yet.").foregroundStyle(.secondary) }
+        SurfaceCard {
+          HStack(spacing: 10) {
+            Image(systemName: "desktopcomputer")
+              .foregroundColor(.secondary)
+            Text("No other machines yet.")
+              .font(.system(size: 14))
+              .foregroundColor(.secondary)
+          }
+        }
+      } else {
+        ForEach(model.network.machines) { machine in
+          machineCard(machine)
+        }
       }
     case "coming":
-      Section {
+      SurfaceCard {
         HStack(spacing: 12) {
           ProgressView()
-          Text("Joining …")
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Joining …")
+              .font(.system(size: 14, weight: .semibold))
+            Text("An invitation is for one machine and valid for a day. If this one fails, request another.")
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+          }
           Spacer()
           Button("Cancel") { Task { await model.leave() } }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundColor(BrandTheme.danger)
         }
-      } footer: {
-        Text("An invitation is for one machine and valid for a day. If this one fails, request another.")
       }
     case "none":  // not heard yet
-      Section { ProgressView() }
+      SurfaceCard {
+        HStack(spacing: 10) {
+          ProgressView()
+          Text("Connecting …")
+            .font(.system(size: 14))
+            .foregroundColor(.secondary)
+        }
+      }
     case "out":
-      Section {
-        Text("This phone was removed from the network.")
-        Button("Join again") { Task { await model.leave() } }
+      SurfaceCard {
+        VStack(alignment: .leading, spacing: 10) {
+          Text("This phone was removed from the network.")
+            .font(.system(size: 14))
+          Button("Join again") { Task { await model.leave() } }
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundColor(BrandTheme.accent)
+        }
       }
     case "late":
-      Section {
-        Text("This invitation is no longer valid.")
-        Button("Join again") { Task { await model.leave() } }
-      } footer: {
-        Text("It was used, has expired or was withdrawn. Request another.")
+      SurfaceCard {
+        VStack(alignment: .leading, spacing: 8) {
+          Text("This invitation is no longer valid.")
+            .font(.system(size: 14, weight: .semibold))
+          Text("It was used, has expired or was withdrawn. Request another.")
+            .font(.system(size: 12))
+            .foregroundColor(.secondary)
+          Button("Join again") { Task { await model.leave() } }
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundColor(BrandTheme.accent)
+        }
       }
     default:
       if (model.network.shared ?? []).isEmpty {
-        Section {
-          Button("Join") { model.invitation = Invitation(line: "") }
-        } footer: {
-          Text("Scan the code on another machine with the camera, or paste its line.")
+        SurfaceCard {
+          VStack(spacing: 10) {
+            Image(systemName: "qrcode.viewfinder")
+              .font(.system(size: 28))
+              .foregroundColor(BrandTheme.accent)
+            Text("Scan the code on another machine with the camera, or paste its line.")
+              .font(.system(size: 12))
+              .foregroundColor(.secondary)
+              .multilineTextAlignment(.center)
+            Button {
+              model.invitation = Invitation(line: "")
+            } label: {
+              Text("Join")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 9)
+                .background(Capsule().fill(BrandTheme.accent))
+            }
+          }
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 6)
         }
       }
     }
   }
 
-  private func section(_ machine: Machine) -> some View {
-    Section {
-      rows(machine)
-    } header: {
-      header(machine)
+  private func machineCard(_ machine: Machine, footer: String? = nil, shareToRemove: Mesh.Share? = nil) -> some View {
+    let online = machine.ms != nil
+    let things = (model.things[machine.name] ?? []).filter { $0.known || !machine.own }
+    return SurfaceCard(padding: 14) {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 10) {
+          Circle()
+            .fill(online ? BrandTheme.connected : Color.secondary.opacity(0.4))
+            .frame(width: 9, height: 9)
+          VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: machine.name)
+              .font(.system(size: 16, weight: .bold))
+            if !machine.about.isEmpty {
+              Text(verbatim: machine.about)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            }
+          }
+          Spacer()
+          if let ms = machine.ms, ms > 0 {
+            MetricPill(text: "\(max(1, Int(ms.rounded()))) ms", color: BrandTheme.rttColor(ms))
+          } else if !online {
+            MetricPill(text: NSLocalizedString("Offline", comment: ""), color: .secondary)
+          }
+        }
+
+        if online {
+          if !things.isEmpty {
+            Divider()
+            ForEach(things) { thing in
+              Button {
+                open(thing, on: machine)
+              } label: {
+                HStack(spacing: 10) {
+                  Image(systemName: thing.symbol)
+                    .font(.system(size: 14))
+                    .foregroundColor(BrandTheme.accent)
+                    .frame(width: 24)
+                  Text(verbatim: thing.name)
+                    .font(.system(size: 14))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                  Spacer()
+                  Text(verbatim: String(thing.port))
+                    .font(.system(size: 12, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 4)
+              }
+            }
+          }
+          if let exit = model.exit(at: machine.name) {
+            Divider()
+            Toggle(isOn: goesOut(by: exit)) {
+              Label("Use as exit", systemImage: "arrow.up.right")
+                .font(.system(size: 14, weight: .medium))
+            }
+            .tint(BrandTheme.connected)
+            .disabled(model.busy || model.inUse == exit && !model.mayBeDirect)
+          } else if things.isEmpty {
+            Text("Nothing to open")
+              .font(.system(size: 12))
+              .foregroundColor(.secondary)
+          }
+        }
+
+        if let footer {
+          Text(verbatim: footer)
+            .font(.system(size: 11))
+            .foregroundColor(.secondary)
+        }
+        if let shareToRemove {
+          Divider()
+          Button(role: .destructive) {
+            Task { await model.drop(share: shareToRemove.id) }
+          } label: {
+            Text("Remove this share")
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundColor(BrandTheme.danger)
+          }
+        }
+      }
     }
   }
 
@@ -124,81 +302,38 @@ struct MachinesView: View {
     let machines = (share.machines ?? []).map { Machine($0) }
     if share.state == "in" {
       ForEach(machines) { machine in
-        Section {
-          rows(machine)
-          if machine.id == machines.last?.id { remove(share) }
-        } header: {
-          header(machine)
-        } footer: {
-          if machine.id == machines.last?.id { Text("Shared by others") }
-        }
+        machineCard(
+          machine,
+          footer: machine.id == machines.last?.id ? NSLocalizedString("Shared by others", comment: "") : nil,
+          shareToRemove: machine.id == machines.last?.id ? share : nil
+        )
       }
     } else {
-      Section {
-        switch share.state {
-        case "out":
-          Text("No longer shared").foregroundStyle(.secondary)
-        case "late":
-          Text("This share was used, has expired or was withdrawn.").foregroundStyle(.secondary)
-        case "off":
-          Text(verbatim: share.error ?? "").foregroundStyle(.secondary)
-        default:
-          HStack(spacing: 12) {
-            ProgressView()
-            Text("Connecting …")
+      SurfaceCard(padding: 14) {
+        VStack(alignment: .leading, spacing: 8) {
+          switch share.state {
+          case "out":
+            Text("No longer shared").font(.system(size: 14)).foregroundColor(.secondary)
+          case "late":
+            Text("This share was used, has expired or was withdrawn.").font(.system(size: 13)).foregroundColor(.secondary)
+          case "off":
+            Text(verbatim: share.error ?? "").font(.system(size: 13)).foregroundColor(.secondary)
+          default:
+            HStack(spacing: 10) {
+              ProgressView()
+              Text("Connecting …").font(.system(size: 14))
+            }
           }
-        }
-        remove(share)
-      }
-    }
-  }
-
-  private func remove(_ share: Mesh.Share) -> some View {
-    Button("Remove this share", role: .destructive) { Task { await model.drop(share: share.id) } }
-  }
-
-  @ViewBuilder private func rows(_ machine: Machine) -> some View {
-    // Of somebody else's there is only what was shared, known or not.
-    let things = (model.things[machine.name] ?? []).filter { $0.known || !machine.own }
-    if machine.ms == nil {
-      Text("Offline").foregroundStyle(.secondary)
-    } else {
-      ForEach(things) { thing in
-        Button {
-          open(thing, on: machine)
-        } label: {
-          HStack(spacing: 12) {
-            Image(systemName: thing.symbol).frame(width: 24)
-            Text(verbatim: thing.name).foregroundStyle(Color.primary).lineLimit(1)
-            Spacer()
-            Text(verbatim: String(thing.port))
-              .font(.footnote).monospacedDigit().foregroundStyle(.secondary)
+          Button(role: .destructive) {
+            Task { await model.drop(share: share.id) }
+          } label: {
+            Text("Remove this share")
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundColor(BrandTheme.danger)
           }
         }
       }
-      if let exit = model.exit(at: machine.name) {
-        Toggle(isOn: goesOut(by: exit)) {
-          Label("Use as exit", systemImage: "arrow.up.right")
-        }
-        .disabled(model.busy || model.inUse == exit && !model.mayBeDirect)
-      } else if things.isEmpty {
-        Text("Nothing to open").foregroundStyle(.secondary)
-      }
     }
-  }
-
-  private func header(_ machine: Machine) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 8) {
-      Text(verbatim: machine.name).font(.title3).fontWeight(.heavy).foregroundStyle(Color.primary)
-      Text(verbatim: machine.about).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-      Spacer(minLength: 8)
-      if let ms = machine.ms, ms > 0 {
-        Text(verbatim: String(max(1, Int(ms.rounded()))))
-          .font(.title2).fontWeight(.heavy).monospacedDigit().foregroundStyle(Color.primary)
-        Text(verbatim: "ms").font(.caption).foregroundStyle(.secondary)
-      }
-    }
-    .textCase(nil)
   }
 
   private func goesOut(by exit: String) -> Binding<Bool> {
@@ -223,6 +358,7 @@ struct MachinesView: View {
   private func copy(_ text: String) {
     UIPasteboard.general.string = text
     copied = text
+    BrandTheme.hapticTap()
     Task {
       try? await Task.sleep(nanoseconds: 3_000_000_000)
       if copied == text { copied = nil }
@@ -267,7 +403,11 @@ struct JoinView: View {
             .disableAutocorrection(true)
         }
         if let problem = model.problem {
-          Section { Text(problem).font(.footnote).foregroundStyle(.red) }
+          Section {
+            Text(verbatim: problem)
+              .font(.footnote)
+              .foregroundColor(BrandTheme.danger)
+          }
         }
       }
       .disabled(joining)
