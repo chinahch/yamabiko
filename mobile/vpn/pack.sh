@@ -39,28 +39,30 @@ for req in AppIcon60x60@2x.png AppIcon60x60@3x.png; do
   [ -f "$app/$req" ] || { echo "missing required icon $app/$req" >&2; exit 1; }
 done
 
-plist="$app/Info.plist"
-for key in :CFBundleIcons :CFBundleIcons~ipad :CFBundleIconFiles :CFBundleIconName; do
-  /usr/libexec/PlistBuddy -c "Delete $key" "$plist" >/dev/null 2>&1 || true
-done
-/usr/libexec/PlistBuddy \
-  -c "Add :CFBundleIcons dict" \
-  -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" \
-  -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" \
-  -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" \
-  -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:1 string AppIcon40x40" \
-  -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:2 string AppIcon29x29" \
-  -c "Add :CFBundleIcons~ipad dict" \
-  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon dict" \
-  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles array" \
-  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon76x76" \
-  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:1 string AppIcon83.5x83.5" \
-  -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:2 string AppIcon60x60" \
-  -c "Add :CFBundleIconFiles array" \
-  -c "Add :CFBundleIconFiles:0 string AppIcon60x60@3x.png" \
-  -c "Add :CFBundleIconFiles:1 string AppIcon60x60@2x.png" \
-  -c "Add :CFBundleIconFiles:2 string AppIcon76x76@2x~ipad.png" \
-  "$plist"
+python3 - "$app/Info.plist" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    data = plistlib.load(f)
+data.pop("CFBundleIconName", None)
+data["CFBundleIcons"] = {
+    "CFBundlePrimaryIcon": {
+        "CFBundleIconFiles": ["AppIcon60x60", "AppIcon40x40", "AppIcon29x29"],
+    }
+}
+data["CFBundleIcons~ipad"] = {
+    "CFBundlePrimaryIcon": {
+        "CFBundleIconFiles": ["AppIcon76x76", "AppIcon83.5x83.5", "AppIcon60x60"],
+    }
+}
+data["CFBundleIconFiles"] = [
+    "AppIcon60x60@3x.png",
+    "AppIcon60x60@2x.png",
+    "AppIcon76x76@2x~ipad.png",
+]
+with open(p, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+PY
 
 entitle() { # entitle FILE BUNDLE
   id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$2/Info.plist")
