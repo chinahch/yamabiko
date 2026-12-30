@@ -421,6 +421,11 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(liveStartTimeout + 10*time.Second))
 			res, err := mv.Move(name)
 			if err == nil {
+				if r.URL.Query().Get("cut") == "1" && !res.Already {
+					if d, ok := cli.(interface{ DropOld() int }); ok {
+						d.DropOld()
+					}
+				}
 				if res.Node && !res.Already && cfgPath != "" {
 					configMu.Lock()
 					_, _, perr := startOnNode(cfgPath, name) // the next run starts there too

@@ -17,6 +17,7 @@
 "Exit" = "节点";
 "In use" = "当前节点";
 "Active" = "使用中";
+"Switched to %@" = "已切换至 %@";
 "Nodes" = "节点列表";
 "No nodes yet" = "暂无可用节点";
 "No node configured" = "未配置节点";

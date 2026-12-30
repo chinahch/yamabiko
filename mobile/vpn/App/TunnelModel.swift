@@ -77,6 +77,8 @@ final class TunnelModel: ObservableObject {
   @Published private(set) var probeResults: [String: ProbeResult] = [:]
   @Published private(set) var probingNodeNames: Set<String> = []
   @Published private(set) var probingNodes = false
+  @Published private(set) var switchingToNode: String?
+  @Published var switchNotice: String?
   @Published private(set) var log: [String] = []
   @Published private(set) var network = Mesh(state: "none")
   @Published private(set) var things: [String: [Thing]] = [:]  // by the machine's name
@@ -1087,22 +1089,54 @@ final class TunnelModel: ObservableObject {
     return json["since"] as? String ?? ""
   }
 
-  /// Moves to another exit or node, or to none (""), or sets a lane to one, without
-  /// a restart: the connections under way finish where they are.
+  /// Moves to another exit or node, or to none (""), or sets a lane to one.
+  /// Full-exit switches pass `cut=1` so old TCP/UDP/QUIC connections drop
+  /// immediately instead of lingering for up to 10 minutes on the previous node.
   func move(to exit: String, lane: String? = nil) async {
     guard !busy else { return }
     busy = true
-    defer { busy = false }
+    problem = nil
+    if lane == nil {
+      switchingToNode = exit
+    }
+    defer {
+      busy = false
+      switchingToNode = nil
+    }
     var target = "/switch?exit=" + escaped(exit)
-    if let lane { target += "&lane=" + escaped(lane) }
+    if let lane {
+      target += "&lane=" + escaped(lane)
+    } else {
+      target += "&cut=1"
+    }
     guard let answer = await control("POST", target) else {
-      problem = String(localized: "The tunnel did not answer.")
+      let msg = String(localized: "The tunnel did not answer.")
+      problem = msg
+      showSwitchNotice(msg)
       return
     }
     if answer.status == 200 {
       take(status: answer.body)
+      if lane == nil && !exit.isEmpty {
+        config = updateActiveInTOML(config, to: exit)
+        save()
+      }
+      if lane == nil {
+        let display = exit.isEmpty ? NSLocalizedString("Direct", comment: "") : exit
+        showSwitchNotice(String(format: NSLocalizedString("Switched to %@", comment: ""), display))
+      }
     } else {
-      problem = answer.body.trimmingCharacters(in: .whitespacesAndNewlines)
+      let msg = answer.body.trimmingCharacters(in: .whitespacesAndNewlines)
+      problem = msg
+      showSwitchNotice(msg)
+    }
+  }
+
+  private func showSwitchNotice(_ message: String) {
+    switchNotice = message
+    Task {
+      try? await Task.sleep(nanoseconds: 2_500_000_000)
+      if switchNotice == message { switchNotice = nil }
     }
   }
 

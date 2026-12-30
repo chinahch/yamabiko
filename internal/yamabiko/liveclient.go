@@ -862,6 +862,36 @@ func (l *liveClient) retire(r *liveRun) {
 	}
 }
 
+// DropOld immediately terminates every retired client left behind by a switch:
+// active proxied TCP streams are cut, old UDP/QUIC flow bindings are retired so
+// apps reconnect on the new exit at once, and the old client context is cancelled
+// to free memory immediately (critical inside iOS's 50 MiB extension limit).
+func (l *liveClient) DropOld() int {
+	l.mu.Lock()
+	old := l.old
+	l.old = nil
+	l.mu.Unlock()
+	if len(old) == 0 {
+		return 0
+	}
+	for _, r := range old {
+		if l.view != nil {
+			l.view.cut(r.name)
+		}
+		left := 0
+		if l.mux != nil && r.port != nil {
+			left = l.mux.Flows(r.port)
+			l.mux.Retire(r.port)
+		}
+		if r.cancel != nil {
+			r.cancel()
+		}
+		log.Printf("yamabiko: %q cut immediately on switch (%d flow(s))", r.name, left)
+	}
+	sessionNews.Tell()
+	return len(old)
+}
+
 // Finishing says which clients no lane has are still carrying connections.
 func (l *liveClient) Finishing() []map[string]any {
 	l.mu.Lock()

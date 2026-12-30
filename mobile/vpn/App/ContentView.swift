@@ -92,6 +92,12 @@ struct HomeView: View {
         }
       }
       .sheet(isPresented: $addingSub) { AddSubscriptionSheet() }
+      .safeAreaInset(edge: .bottom) {
+        if let notice = model.switchNotice {
+          ToastBanner(message: notice)
+            .padding(.bottom, 10)
+        }
+      }
     }
     .navigationViewStyle(.stack)
   }
@@ -465,10 +471,16 @@ struct HomeView: View {
       Task { await model.move(to: "") }
     } label: {
       HStack(spacing: 12) {
-        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-          .font(.system(size: 19))
-          .foregroundColor(selected ? BrandTheme.connected : Color.secondary.opacity(0.45))
-          .frame(width: 24)
+        if model.switchingToNode == "" {
+          ProgressView()
+            .scaleEffect(0.8)
+            .frame(width: 24, height: 24)
+        } else {
+          Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 19))
+            .foregroundColor(selected ? BrandTheme.connected : Color.secondary.opacity(0.45))
+            .frame(width: 24)
+        }
         VStack(alignment: .leading, spacing: 2) {
           Text("Direct")
             .font(.system(size: 15, weight: selected ? .semibold : .regular))
@@ -498,10 +510,16 @@ struct HomeView: View {
       Task { await model.selectNode(node.name) }
     } label: {
       HStack(spacing: 12) {
-        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-          .font(.system(size: 19))
-          .foregroundColor(selected ? BrandTheme.connected : Color.secondary.opacity(0.45))
-          .frame(width: 24)
+        if model.switchingToNode == node.name {
+          ProgressView()
+            .scaleEffect(0.8)
+            .frame(width: 24, height: 24)
+        } else {
+          Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 19))
+            .foregroundColor(selected ? BrandTheme.connected : Color.secondary.opacity(0.45))
+            .frame(width: 24)
+        }
 
         VStack(alignment: .leading, spacing: 3) {
           Text(verbatim: node.name)
