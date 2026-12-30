@@ -963,8 +963,16 @@ final class TunnelModel: ObservableObject {
       let activePaths = paths.filter {
         ($0["active"] as? Bool) == true && ($0["dead"] as? Bool) != true
       }.count
-      let bestRTT = paths.compactMap { ($0["rtt_ms"] as? NSNumber)?.int64Value }.filter { $0 > 0 }.min() ?? 0
-      let loss = paths.compactMap { ($0["loss"] as? NSNumber)?.doubleValue }.first ?? 0
+      let rtts: [Int64] = paths.compactMap { path in
+        guard let num = path["rtt_ms"] as? NSNumber else { return nil }
+        let v = num.int64Value
+        return v > 0 ? v : nil
+      }
+      let bestRTT: Int64 = rtts.min() ?? 0
+      let losses: [Double] = paths.compactMap { path in
+        (path["loss"] as? NSNumber)?.doubleValue
+      }
+      let loss: Double = losses.first ?? 0
       telemetry = ActiveTelemetry(
         rttMs: bestRTT,
         loss: loss,
