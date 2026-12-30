@@ -285,6 +285,28 @@ func FirstConfig(pasted, home string) (string, error) {
 	return yamabiko.FirstConfig(ctx, pasted, home, "")
 }
 
+// ProbeNodeURL measures real end-to-end HTTP latency (default
+// http://cp.cloudflare.com/generate_204) through the named node in config,
+// returning JSON {"ok":bool,"rtt_ms":int64,"error":string}.
+func ProbeNodeURL(config, nodeName, testURL string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	type result struct {
+		OK    bool   `json:"ok"`
+		RTTms int64  `json:"rtt_ms"`
+		Error string `json:"error,omitempty"`
+	}
+	rtt, err := yamabiko.ProbeNodeURL(ctx, config, nodeName, testURL)
+	var res result
+	if err != nil {
+		res = result{OK: false, RTTms: 0, Error: err.Error()}
+	} else {
+		res = result{OK: true, RTTms: rtt}
+	}
+	b, _ := json.Marshal(res)
+	return string(b)
+}
+
 // DeriveKeys derives the key of every password a configuration names and
 // returns them as JSON, each password with its key in base64. A derivation
 // takes 64 MiB, more than a VPN service may use: the application derives the

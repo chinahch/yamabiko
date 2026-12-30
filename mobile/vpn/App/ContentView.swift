@@ -537,14 +537,30 @@ struct HomeView: View {
 
         Spacer(minLength: 6)
 
-        if let probe {
-          if probe.ok {
-            MetricPill(text: "\(max(1, probe.rttMs)) ms", color: BrandTheme.rttColor(probe.rttMs))
-          } else {
-            MetricPill(text: NSLocalizedString("Timeout", comment: ""), color: BrandTheme.danger)
+        if model.probingNodeNames.contains(node.name) {
+          ProgressView()
+            .scaleEffect(0.75)
+            .frame(width: 24, height: 24)
+        } else if let probe {
+          Button {
+            BrandTheme.hapticTap()
+            Task { await model.probeSingleNode(node.name) }
+          } label: {
+            if probe.ok {
+              MetricPill(text: "\(max(1, probe.rttMs)) ms", color: BrandTheme.rttColor(probe.rttMs))
+            } else {
+              MetricPill(text: NSLocalizedString("Timeout", comment: ""), color: BrandTheme.danger)
+            }
           }
+          .buttonStyle(.plain)
         } else if selected && model.connected {
-          MetricPill(text: NSLocalizedString("Active", comment: ""), color: BrandTheme.connected)
+          Button {
+            BrandTheme.hapticTap()
+            Task { await model.probeSingleNode(node.name) }
+          } label: {
+            MetricPill(text: NSLocalizedString("Active", comment: ""), color: BrandTheme.connected)
+          }
+          .buttonStyle(.plain)
         }
       }
       .padding(.horizontal, 14)

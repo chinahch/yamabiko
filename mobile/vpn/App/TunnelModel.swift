@@ -75,6 +75,7 @@ final class TunnelModel: ObservableObject {
   @Published private(set) var telemetry: ActiveTelemetry?
   @Published private(set) var parsedNodes: [NodeEntry] = []
   @Published private(set) var probeResults: [String: ProbeResult] = [:]
+  @Published private(set) var probingNodeNames: Set<String> = []
   @Published private(set) var probingNodes = false
   @Published private(set) var log: [String] = []
   @Published private(set) var network = Mesh(state: "none")
@@ -602,31 +603,94 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  /// Probes all configured nodes using the core's GET /nodes endpoint in the app process.
+  static let cfTestURL = "http://cp.cloudflare.com/generate_204"
+  static let cfTestHTTPSURL = "https://cp.cloudflare.com/generate_204"
+
+  /// Probes a single node end-to-end against Cloudflare 204. When probing the
+  /// currently active VPN node, routes through the live TUN via URLSession
+  /// (HTTPS for iOS ATS) so we don't open a competing duplicate session.
+  func probeSingleNode(_ name: String) async {
+    let trimmed = config.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty, !trimmed.isEmpty, !probingNodeNames.contains(name) else { return }
+    probingNodeNames.insert(name)
+    defer { probingNodeNames.remove(name) }
+
+    if connected && !inUse.isEmpty && name == inUse {
+      guard let url = URL(string: Self.cfTestHTTPSURL) else {
+        probeResults[name] = ProbeResult(ok: false, rttMs: 0)
+        return
+      }
+      let cfg = URLSessionConfiguration.ephemeral
+      cfg.timeoutIntervalForRequest = 5
+      cfg.timeoutIntervalForResource = 5
+      cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+      let session = URLSession(configuration: cfg)
+      defer { session.invalidateAndCancel() }
+      var req = URLRequest(url: url)
+      req.httpMethod = "GET"
+      req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+      let t0 = Date()
+      do {
+        let (_, response) = try await session.data(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code >= 200 && code < 400 {
+          let ms = max(Int64(1), Int64((Date().timeIntervalSince(t0) * 1000.0).rounded()))
+          probeResults[name] = ProbeResult(ok: true, rttMs: ms)
+        } else {
+          probeResults[name] = ProbeResult(ok: false, rttMs: 0)
+        }
+      } catch {
+        probeResults[name] = ProbeResult(ok: false, rttMs: 0)
+      }
+      return
+    }
+
+    let configText = config
+    let targetURL = Self.cfTestURL
+    let rawJSON = await Task.detached(priority: .userInitiated) { () -> String in
+      MobileProbeNodeURL(configText, name, targetURL)
+    }.value
+    guard let data = rawJSON.data(using: .utf8),
+      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+      probeResults[name] = ProbeResult(ok: false, rttMs: 0)
+      return
+    }
+    let ok = obj["ok"] as? Bool ?? false
+    let rtt = (obj["rtt_ms"] as? NSNumber)?.int64Value ?? 0
+    probeResults[name] = ProbeResult(ok: ok, rttMs: rtt)
+  }
+
+  /// Probes all displayed nodes against Cloudflare 204 with bounded concurrency (4)
+  /// so each node's latency pill updates immediately as it finishes.
   func probeAllNodes() async {
-    guard !probingNodes, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    guard !probingNodes else { return }
+    let names = displayNodes.map(\.name)
+    guard !names.isEmpty, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return
+    }
     probingNodes = true
     defer { probingNodes = false }
-    save()
-    guard let file = configFile else { return }
-    let path = file.path
-    let data = await Task.detached(priority: .userInitiated) { () -> Data? in
-      guard let ans = MobileSettings(path, "GET", "/nodes", ""),
-        ans.status == 200
-      else { return nil }
-      return ans.body
-    }.value
-    guard let data,
-      let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-    else { return }
-    var results: [String: ProbeResult] = [:]
-    for item in items {
-      guard let name = item["name"] as? String, !name.isEmpty else { continue }
-      let ok = item["ok"] as? Bool ?? false
-      let rtt = (item["rtt_ms"] as? NSNumber)?.int64Value ?? 0
-      results[name] = ProbeResult(ok: ok, rttMs: rtt)
+    let maxConcurrent = 4
+    var nextIndex = 0
+    await withTaskGroup(of: Void.self) { group in
+      while nextIndex < min(maxConcurrent, names.count) {
+        let name = names[nextIndex]
+        nextIndex += 1
+        group.addTask {
+          await self.probeSingleNode(name)
+        }
+      }
+      while await group.next() != nil {
+        if nextIndex < names.count {
+          let name = names[nextIndex]
+          nextIndex += 1
+          group.addTask {
+            await self.probeSingleNode(name)
+          }
+        }
+      }
     }
-    probeResults = results
   }
 
   // MARK: subscriptions

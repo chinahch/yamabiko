@@ -25,7 +25,7 @@
 "Tap power to start tunnel" = "点击电源按钮启动代理";
 "Add a subscription URL or import from clipboard to get started." = "请添加订阅链接或从剪贴板导入节点。";
 "Bypass tunnel exit" = "流量不经代理直连";
-"Test Latency" = "测速";
+"Test Latency" = "CF 测速";
 "Timeout" = "超时";
 "RTT" = "延迟";
 "Loss" = "丢包";
