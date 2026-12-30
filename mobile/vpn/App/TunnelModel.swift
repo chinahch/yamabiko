@@ -616,7 +616,7 @@ final class TunnelModel: ObservableObject {
     defer { probingNodeNames.remove(name) }
 
     if connected && !inUse.isEmpty && name == inUse {
-      guard let url = URL(string: Self.cfTestHTTPSURL) else {
+      guard let url = URL(string: Self.cfTestURL) else {
         probeResults[name] = ProbeResult(ok: false, rttMs: 0)
         return
       }
@@ -661,29 +661,47 @@ final class TunnelModel: ObservableObject {
     probeResults[name] = ProbeResult(ok: ok, rttMs: rtt)
   }
 
-  /// Probes all displayed nodes against Cloudflare 204 with bounded concurrency (4)
+  /// Probes all displayed nodes against Cloudflare 204 with bounded concurrency (3)
   /// so each node's latency pill updates immediately as it finishes.
   func probeAllNodes() async {
     guard !probingNodes else { return }
     let names = displayNodes.map(\.name)
-    guard !names.isEmpty, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    let configText = config
+    guard !names.isEmpty, !configText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       return
     }
     probingNodes = true
     defer { probingNodes = false }
-    let maxConcurrent = 4
+
+    // Measure the active VPN node first in isolation so it never competes with
+    // Argon2id key derivation CPU spikes or parallel UDP handshakes.
+    let activeName = (connected && !inUse.isEmpty && names.contains(inUse)) ? inUse : nil
+    if let activeName {
+      await probeSingleNode(activeName)
+    }
+
+    let remaining = activeName == nil ? names : names.filter { $0 != activeName }
+    guard !remaining.isEmpty else { return }
+
+    // Warm the Go PSK derivation cache once before concurrent probing.
+    await Task.detached(priority: .userInitiated) {
+      var err: NSError?
+      _ = MobileDeriveKeys(configText, &err)
+    }.value
+
+    let maxConcurrent = 3
     var nextIndex = 0
     await withTaskGroup(of: Void.self) { group in
-      while nextIndex < min(maxConcurrent, names.count) {
-        let name = names[nextIndex]
+      while nextIndex < min(maxConcurrent, remaining.count) {
+        let name = remaining[nextIndex]
         nextIndex += 1
         group.addTask {
           await self.probeSingleNode(name)
         }
       }
       while await group.next() != nil {
-        if nextIndex < names.count {
-          let name = names[nextIndex]
+        if nextIndex < remaining.count {
+          let name = remaining[nextIndex]
           nextIndex += 1
           group.addTask {
             await self.probeSingleNode(name)

@@ -51,35 +51,34 @@ struct HomeView: View {
 
   var body: some View {
     NavigationView {
-      ZStack {
-        BrandTheme.background.ignoresSafeArea()
-        ScrollView {
-          VStack(spacing: 16) {
-            heroCard
-            if let problem = model.problem {
-              warningCard(problem, icon: "exclamationmark.triangle.fill", color: BrandTheme.danger)
-            } else if model.connected && model.silent {
-              warningCard(
-                NSLocalizedString(
-                  "The tunnel does not answer the application: nothing of it can be shown here.",
-                  comment: ""
-                ),
-                icon: "antenna.radiowaves.left.and.right.slash",
-                color: BrandTheme.danger
-              )
-            }
-            trafficCard
-            nodesSection
-            if model.connected && !model.lanes.isEmpty {
-              lanesSection
-            }
+      ScrollView {
+        VStack(spacing: 16) {
+          heroCard
+          if let problem = model.problem {
+            warningCard(problem, icon: "exclamationmark.triangle.fill", color: BrandTheme.danger)
+          } else if model.connected && model.silent {
+            warningCard(
+              NSLocalizedString(
+                "The tunnel does not answer the application: nothing of it can be shown here.",
+                comment: ""
+              ),
+              icon: "antenna.radiowaves.left.and.right.slash",
+              color: BrandTheme.danger
+            )
           }
-          .padding(.horizontal, 16)
-          .padding(.top, 8)
-          .padding(.bottom, 24)
+          trafficCard
+          nodesSection
+          if model.connected && !model.lanes.isEmpty {
+            lanesSection
+          }
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 24)
       }
+      .background(BrandTheme.background)
       .navigationTitle("Yamabiko")
+      .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .navigationBarTrailing) {
           Button {

@@ -19,7 +19,7 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     MARKETING_VERSION: "313.71"
-    CURRENT_PROJECT_VERSION: "2"
+    CURRENT_PROJECT_VERSION: "3"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
     ENABLE_BITCODE: NO
@@ -54,6 +54,10 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
+        NSAppTransportSecurity:
+          NSExceptionDomains:
+            cp.cloudflare.com:
+              NSExceptionAllowsInsecureHTTPLoads: true
         # The line of an invitation, or of a share, is an address that opens this
         # application: the camera offers it for the code on another machine.
         CFBundleURLTypes:

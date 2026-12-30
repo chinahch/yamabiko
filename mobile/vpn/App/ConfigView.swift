@@ -13,23 +13,22 @@ struct ConfigView: View {
 
   var body: some View {
     NavigationView {
-      ZStack {
-        BrandTheme.background.ignoresSafeArea()
-        ScrollView {
-          VStack(spacing: 16) {
-            if let problem = model.problem {
-              errorCard(problem)
-            }
-            subscriptionsSection
-            configurationSection
-            aboutSection
+      ScrollView {
+        VStack(spacing: 16) {
+          if let problem = model.problem {
+            errorCard(problem)
           }
-          .padding(.horizontal, 16)
-          .padding(.top, 8)
-          .padding(.bottom, 24)
+          subscriptionsSection
+          configurationSection
+          aboutSection
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 24)
       }
+      .background(BrandTheme.background)
       .navigationTitle("Configuration")
+      .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .navigationBarTrailing) {
           Button {

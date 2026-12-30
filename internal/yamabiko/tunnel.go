@@ -57,7 +57,8 @@ type TunnelSettings struct {
 	Prefix  int      `json:"prefix"`  // the length of its network's prefix
 	MTU     int      `json:"mtu"`
 	DNS     []string `json:"dns"`     // resolvers the system is to ask, by way of the adapter; none leaves the system's as they are
-	Outside []string `json:"outside"` // IPv4 networks to keep outside the adapter: the servers, and the direct networks unless route.split = "client"
+	Outside  []string `json:"outside"`            // IPv4 networks to keep outside the adapter: the servers, and the direct networks unless route.split = "client"
+	Outside6 []string `json:"outside6,omitempty"` // IPv6 server /128 addresses to keep outside the adapter when IPv6 is captured
 	IPv6    bool     `json:"ipv6"`    // take IPv6 into the adapter as well, so that nothing goes beside the tunnel: refused there, or carried
 	// Address6 and Prefix6 are the adapter's IPv6 address where IPv6 is
 	// carried (route.ipv6 = "tunnel"); without them, what comes in is refused
@@ -573,16 +574,25 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 		cur := *curTun.Load()
 		curSettings := TunnelSettings{Address: cur.Addr().String(), Prefix: cur.Bits(), MTU: mtu}
 		all, alone := curSettings, curSettings
-		all.DNS, all.Outside, all.IPv6 = []string{}, []string{}, blockIPv6(doc) || carryIPv6(doc)
+		all.DNS, all.Outside, all.Outside6, all.IPv6 = []string{}, []string{}, nil, blockIPv6(doc) || carryIPv6(doc)
 		if tun6.IsValid() {
 			all.Address6, all.Prefix6 = tun6.Addr().String(), tun6.Bits()
 		}
 		for _, a := range dnsOrNone(d) {
 			all.DNS = append(all.DNS, a.String())
 		}
+		seen6 := map[netip.Addr]bool{}
 		for _, a := range servers {
-			if ip, ok := netip.AddrFromSlice(a.IP.To4()); ok {
-				all.Outside = append(all.Outside, netip.PrefixFrom(ip, 32).String())
+			if ip4 := a.IP.To4(); ip4 != nil {
+				if ip, ok := netip.AddrFromSlice(ip4); ok {
+					all.Outside = append(all.Outside, netip.PrefixFrom(ip, 32).String())
+				}
+			} else if ip, ok := netip.AddrFromSlice(a.IP); ok {
+				ip = ip.Unmap()
+				if ip.Is6() && !seen6[ip] {
+					seen6[ip] = true
+					all.Outside6 = append(all.Outside6, netip.PrefixFrom(ip, 128).String())
+				}
 			}
 		}
 		if split == splitSystem {

@@ -154,6 +154,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         addresses: [wanted.address6 ?? "fd79:616d:6162::2"],
         networkPrefixLengths: [NSNumber(value: wanted.prefix6 ?? 64)])
       v6.includedRoutes = [NEIPv6Route.default()]
+      let excluded6 = (wanted.outside6 ?? []).compactMap(route6)
+      if !excluded6.isEmpty {
+        v6.excludedRoutes = excluded6
+      }
       settings.ipv6Settings = v6
     }
     if !wanted.dns.isEmpty {
@@ -189,6 +193,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       return nil
     }
     return NEIPv4Route(destinationAddress: String(parts[0]), subnetMask: mask(prefix))
+  }
+
+  /// "2001:db8::1/128" as an IPv6 route.
+  private func route6(_ network: String) -> NEIPv6Route? {
+    let parts = network.split(separator: "/")
+    guard parts.count == 2, let prefix = Int(parts[1]), (0...128).contains(prefix) else {
+      return nil
+    }
+    return NEIPv6Route(destinationAddress: String(parts[0]), networkPrefixLength: NSNumber(value: prefix))
   }
 
   // MARK: packets
@@ -252,6 +265,7 @@ private struct Wanted: Decodable {
   let mtu: Int
   let dns: [String]
   let outside: [String]
+  let outside6: [String]?
   let ipv6: Bool
   let address6: String?
   let prefix6: Int?
