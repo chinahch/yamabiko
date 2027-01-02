@@ -39,6 +39,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         log.error("the keys from the application were not taken: \(error?.localizedDescription ?? "?", privacy: .public)")
       }
     }
+    MobileLetAsk(conf[Shared.wordKey] as? String ?? "")
     adapter.flow = packetFlow
     adapter.change = { [weak self] json in self?.change(json) }
     let state = stateDirectory()
