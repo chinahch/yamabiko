@@ -12,106 +12,103 @@ struct MachinesView: View {
   @State private var copied: String?
 
   var body: some View {
-    NavigationView {
-      ScrollView {
-        VStack(spacing: 16) {
-          if let problem = model.problem {
-            HStack(alignment: .top, spacing: 10) {
-              Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(BrandTheme.danger)
-              Text(verbatim: problem)
-                .font(.system(size: 13))
-                .foregroundColor(BrandTheme.danger)
-              Spacer(minLength: 0)
-            }
-            .padding(12)
-            .background(
-              RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(BrandTheme.danger.opacity(0.10))
-            )
+    ScrollView {
+      VStack(spacing: 16) {
+        if let problem = model.problem {
+          HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+              .foregroundColor(BrandTheme.danger)
+            Text(verbatim: problem)
+              .font(.system(size: 13))
+              .foregroundColor(BrandTheme.danger)
+            Spacer(minLength: 0)
           }
+          .padding(12)
+          .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+              .fill(BrandTheme.danger.opacity(0.10))
+          )
+        }
 
-          if model.connected {
-            own
-            ForEach(model.network.shared ?? []) { share in
-              shared(share)
-            }
-          } else {
-            SurfaceCard {
-              VStack(spacing: 12) {
-                ZStack {
-                  Circle()
-                    .fill(BrandTheme.accent.opacity(0.14))
-                    .frame(width: 52, height: 52)
-                  Image(systemName: "network")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundColor(BrandTheme.accent)
-                }
-                Text("The tunnel is off.")
-                  .font(.system(size: 16, weight: .semibold))
-                Text("To add this phone, scan the code on another machine with the camera, or tap + and paste its line.")
-                  .font(.system(size: 12))
-                  .foregroundColor(.secondary)
-                  .multilineTextAlignment(.center)
-                Button {
-                  BrandTheme.hapticTap()
-                  Task { await model.connect() }
-                } label: {
-                  Text("Turn it on")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 10)
-                    .background(Capsule().fill(BrandTheme.accent))
-                }
-                .disabled(model.busy || model.config.isEmpty || model.changing)
-                .opacity((model.busy || model.config.isEmpty || model.changing) ? 0.5 : 1)
+        if model.connected {
+          own
+          ForEach(model.network.shared ?? []) { share in
+            shared(share)
+          }
+        } else {
+          SurfaceCard {
+            VStack(spacing: 12) {
+              ZStack {
+                Circle()
+                  .fill(BrandTheme.accent.opacity(0.14))
+                  .frame(width: 52, height: 52)
+                Image(systemName: "network")
+                  .font(.system(size: 22, weight: .semibold))
+                  .foregroundColor(BrandTheme.accent)
               }
-              .frame(maxWidth: .infinity)
-              .padding(.vertical, 8)
+              Text("The tunnel is off.")
+                .font(.system(size: 16, weight: .semibold))
+              Text("To add this phone, scan the code on another machine with the camera, or tap + and paste its line.")
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+              Button {
+                BrandTheme.hapticTap()
+                Task { await model.connect() }
+              } label: {
+                Text("Turn it on")
+                  .font(.system(size: 14, weight: .semibold))
+                  .foregroundColor(.white)
+                  .padding(.horizontal, 22)
+                  .padding(.vertical, 10)
+                  .background(Capsule().fill(BrandTheme.accent))
+              }
+              .disabled(model.busy || model.config.isEmpty || model.changing)
+              .opacity((model.busy || model.config.isEmpty || model.changing) ? 0.5 : 1)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
           }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 24)
       }
-      .background(BrandTheme.background)
-      .navigationTitle("Machines")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItemGroup(placement: .navigationBarTrailing) {
-          Button {
-            model.invitation = Invitation(line: "")
+      .padding(.horizontal, 16)
+      .padding(.top, 12)
+      .padding(.bottom, 24)
+    }
+    .background(BrandTheme.background)
+    .navigationTitle("Machines")
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      ToolbarItemGroup(placement: .navigationBarTrailing) {
+        Button {
+          model.invitation = Invitation(line: "")
+        } label: {
+          Image(systemName: "plus.circle.fill")
+            .font(.system(size: 18, weight: .semibold))
+            .foregroundColor(BrandTheme.accent)
+        }
+        .accessibilityLabel(Text("Join"))
+        if model.network.state == "in" {
+          Menu {
+            Button("Leave network", role: .destructive) { leaving = true }
           } label: {
-            Image(systemName: "plus.circle.fill")
-              .font(.system(size: 18, weight: .semibold))
-              .foregroundColor(BrandTheme.accent)
+            Image(systemName: "ellipsis.circle")
+              .foregroundColor(.primary)
           }
-          .accessibilityLabel(Text("Join"))
-          if model.network.state == "in" {
-            Menu {
-              Button("Leave network", role: .destructive) { leaving = true }
-            } label: {
-              Image(systemName: "ellipsis.circle")
-                .foregroundColor(.primary)
-            }
-          }
-        }
-      }
-      .confirmationDialog("Leave the network?", isPresented: $leaving, titleVisibility: .visible) {
-        Button("Leave network", role: .destructive) { Task { await model.leave() } }
-      } message: {
-        Text("This phone will need a new invitation to return.")
-      }
-      .safeAreaInset(edge: .bottom) {
-        if let copied {
-          ToastBanner(message: String(format: NSLocalizedString("Copied: %@", comment: ""), copied))
-            .padding(.bottom, 10)
         }
       }
     }
-    .navigationViewStyle(.stack)
+    .confirmationDialog("Leave the network?", isPresented: $leaving, titleVisibility: .visible) {
+      Button("Leave network", role: .destructive) { Task { await model.leave() } }
+    } message: {
+      Text("This phone will need a new invitation to return.")
+    }
+    .safeAreaInset(edge: .bottom) {
+      if let copied {
+        ToastBanner(message: String(format: NSLocalizedString("Copied: %@", comment: ""), copied))
+          .padding(.bottom, 10)
+      }
+    }
   }
 
   @ViewBuilder private var own: some View {

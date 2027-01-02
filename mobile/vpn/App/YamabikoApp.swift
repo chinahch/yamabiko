@@ -3,11 +3,11 @@
 import SwiftUI
 import UIKit
 
-/// yamabiko on a phone, as a VPN: the switch that turns the tunnel on, with its
-/// configuration and what it says of itself, and the machines of one's own.
+/// Yamabiko on iOS as a clean-room Shadowrocket-style VPN client.
 @main
 struct YamabikoApp: App {
   @StateObject private var model = TunnelModel()
+  @StateObject private var settings = AppSettings()
 
   init() {
     let navAppearance = UINavigationBarAppearance()
@@ -26,7 +26,16 @@ struct YamabikoApp: App {
     WindowGroup {
       ContentView()
         .environmentObject(model)
-        .task { await model.load() }
+        .environmentObject(settings)
+        .preferredColorScheme(settings.colorScheme)
+        .accentColor(settings.accentColor)
+        .task {
+          model.testURL = settings.testURL
+          await model.load()
+        }
+        .onChange(of: settings.testURL) { newValue in
+          model.testURL = newValue
+        }
     }
   }
 }

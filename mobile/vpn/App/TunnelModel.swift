@@ -21,18 +21,23 @@ struct SavedSubscription: Identifiable, Codable, Equatable {
   var updatedAt: Date?
 }
 
-/// A node parsed from the local TOML config so nodes are visible and selectable
-/// even before the tunnel starts.
+/// A node parsed from the local TOML config so nodes are visible, selectable,
+/// inspectable, and editable even before the tunnel starts.
 struct NodeEntry: Identifiable, Equatable {
   let name: String
   let server: String
+  let host: String
+  let port: String
   let transport: String
   let look: String
+  let sni: String
+  let password: String
+  let rawURI: String
   let isActive: Bool
   var id: String { name }
 }
 
-/// Latency probe result for a node from GET /nodes.
+/// Latency probe result for a node.
 struct ProbeResult: Equatable {
   let ok: Bool
   let rttMs: Int64
@@ -48,10 +53,47 @@ struct ActiveTelemetry: Equatable {
   let totalPaths: Int
 }
 
+/// Result from GET /route/try or GET /names/try.
+struct RuleTestResult: Equatable {
+  let way: String
+  let by: String
+  let exit: String
+  let problem: String
+}
+
+/// Live tunnel flow entry from GET /flows.
+struct FlowEntry: Identifiable, Equatable {
+  let id: String
+  let name: String
+  let proto: String
+  let dest: String
+  let exit: String
+  let lane: String
+  let bytesUp: Int64
+  let bytesDown: Int64
+  let age: String
+}
+
+/// Summary counters from GET /names.
+struct DNSSummary: Equatable {
+  let enabled: Bool
+  let domestic: Int
+  let foreign: Int
+  let blocked: Int
+  let cached: Int
+  let total: Int
+}
+
+/// Recent DNS query record from GET /names.
+struct DNSRecordEntry: Identifiable, Equatable {
+  let id: String
+  let name: String
+  let verdict: String
+  let by: String
+}
+
 /// The VPN configuration the system keeps for this application, the
 /// configuration text behind it, and what the running tunnel says of itself.
-/// The tunnel runs in the extension's process: it is asked through provider
-/// messages, which reach nobody but this application's own extension.
 @MainActor
 final class TunnelModel: ObservableObject {
   @Published var config: String = ""
@@ -62,11 +104,13 @@ final class TunnelModel: ObservableObject {
   @Published private(set) var waiting = false  // for the exit's first answer
   @Published private(set) var silent = false  // the extension answers nothing it is asked
   @Published private(set) var exits: [String] = []
-  // Those of the configuration that are machines of the network, and their names there.
   @Published private(set) var linked: [String: String] = [:]
   @Published private(set) var lanes: [Lane] = []
+  @Published var globalRoutingMode: String = "rules"  // "rules" | "global" | "direct"
   @Published private(set) var bytesUp: Int64 = 0
   @Published private(set) var bytesDown: Int64 = 0
+  @Published private(set) var totalBytesUp: Int64 = 0
+  @Published private(set) var totalBytesDown: Int64 = 0
   @Published private(set) var speedUp: Int64 = 0
   @Published private(set) var speedDown: Int64 = 0
   @Published private(set) var speedHistoryDown: [Double] = Array(repeating: 0, count: 24)
@@ -77,58 +121,62 @@ final class TunnelModel: ObservableObject {
   @Published private(set) var probeResults: [String: ProbeResult] = [:]
   @Published private(set) var probingNodeNames: Set<String> = []
   @Published private(set) var probingNodes = false
+  @Published private(set) var probedCount = 0
+  @Published private(set) var probeTotalCount = 0
   @Published private(set) var switchingToNode: String?
   @Published var switchNotice: String?
   @Published private(set) var log: [String] = []
   @Published private(set) var network = Mesh(state: "none")
-  @Published private(set) var things: [String: [Thing]] = [:]  // by the machine's name
-  @Published var invitation: Invitation?  // what is asked about: a line that was opened, or none yet
+  @Published private(set) var things: [String: [Thing]] = [:]
+  @Published var invitation: Invitation?
   @Published private(set) var subscriptions: [SavedSubscription] = []
   @Published private(set) var activeSubscriptionID: UUID?
   @Published private(set) var updatingSubscriptionID: UUID?
 
+  /// Latency test target URL synced from AppSettings.
+  var testURL: String = AppSettings.defaultTestURL
+
   private let subscriptionsKey = "yamabiko.subscriptions.v1"
   private let activeSubscriptionKey = "yamabiko.activeSubscriptionID.v1"
+  private let totalUpKey = "yamabiko.stats.totalUp.v1"
+  private let totalDownKey = "yamabiko.stats.totalDown.v1"
   private let historyCount = 24
 
   private var manager: NETunnelProviderManager?
   private var observer: NSObjectProtocol?
   private var watching: [Task<Void, Never>] = []
-  private var heard = false  // the extension has answered since it was connected
-  private var asked: [String: Date] = [:]  // when each machine was asked what there is on it
+  private var heard = false
+  private var asked: [String: Date] = [:]
   private var lastBytesSample: (up: Int64, down: Int64, time: Date)?
+  private var lastStatsSave: Date = .distantPast
+  private var directBypassActive = false
+
+  static let cfTestURL = "http://cp.cloudflare.com/generate_204"
 
   var version: String { MobileVersion() }
   var connected: Bool { status == .connected }
   var changing: Bool { status == .connecting || status == .disconnecting }
 
-  /// Every exit there is is a machine of the network, or there is none: the phone
-  /// may go out by no exit, and is as its system has it then.
   var mayBeDirect: Bool { exits.allSatisfy { $0.hasSuffix(Mesh.suffix) } }
 
-  /// The exit that a machine of the network is: the server of the configuration
-  /// whose link goes to it, or itself. nil: it is none.
   func exit(at machine: String) -> String? {
     if let server = linked.first(where: { $0.value == machine })?.key { return server }
     let own = machine + Mesh.suffix
     return exits.contains(own) ? own : nil
   }
 
-  /// The one of the exits that is in use, whichever way it is reached.
   var inUse: String {
     guard active.hasSuffix(Mesh.suffix) else { return active }
     let machine = active.dropLast(Mesh.suffix.count).split(separator: ">").last ?? ""
     return exit(at: String(machine)) ?? active
   }
 
-  /// The currently selected node name whether connected or disconnected.
   var selectedNodeName: String {
     if connected { return inUse }
     if let activeNode = parsedNodes.first(where: { $0.isActive }) { return activeNode.name }
     return parsedNodes.first?.name ?? ""
   }
 
-  /// Combined node list for display on the Home screen.
   var displayNodes: [NodeEntry] {
     let byName = Dictionary(parsedNodes.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
     if connected && !exits.isEmpty {
@@ -138,8 +186,13 @@ final class TunnelModel: ObservableObject {
         return NodeEntry(
           name: name,
           server: meta?.server ?? "",
+          host: meta?.host ?? "",
+          port: meta?.port ?? "",
           transport: meta?.transport ?? "",
           look: meta?.look ?? "",
+          sni: meta?.sni ?? "",
+          password: meta?.password ?? "",
+          rawURI: meta?.rawURI ?? "",
           isActive: name == current
         )
       }
@@ -147,15 +200,22 @@ final class TunnelModel: ObservableObject {
     return parsedNodes
   }
 
-  // MARK: the configuration text
+  var activeSubscription: SavedSubscription? {
+    guard let id = activeSubscriptionID else { return nil }
+    return subscriptions.first(where: { $0.id == id })
+  }
 
-  private var configFile: URL? {
+  var configByteCount: Int {
+    config.utf8.count
+  }
+
+  // MARK: - Configuration Text & Parsing
+
+  var configFile: URL? {
     FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
       .appendingPathComponent("yamabiko.toml")
   }
 
-  /// Keeps the configuration text for the next launch, in a file only this
-  /// application can read, and not while the phone is locked.
   func save() {
     parseNodesFromConfig()
     guard let file = configFile else { return }
@@ -168,20 +228,72 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  /// Lightweight parser for yamabiko TOML formats (`nodes = [...]`, `exits = [...]`,
-  /// or single `server = "..."`) so the app can render selectable nodes offline.
+  /// Validates arbitrary TOML text using Go core's parser and key derivation without touching the saved file.
+  func validateConfig(_ text: String) async -> String? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return NSLocalizedString("Configuration is empty.", comment: "") }
+    return await Task.detached(priority: .userInitiated) { () -> String? in
+      var err: NSError?
+      _ = MobileDeriveKeys(text, &err)
+      if let err { return err.localizedDescription }
+      let tmpURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("yamabiko-validate-\(UUID().uuidString).toml")
+      defer { try? FileManager.default.removeItem(at: tmpURL) }
+      try? "".data(using: .utf8)?.write(to: tmpURL)
+      if let ans = MobileSettings(tmpURL.path, "POST", "/config", text), ans.status >= 400 {
+        return ans.body.flatMap { String(data: $0, encoding: .utf8) }?
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+      return nil
+    }.value
+  }
+
+  /// Hot-applies the current `config` to the running tunnel via `POST /take`.
+  @discardableResult
+  func hotApplyConfig() async -> String? {
+    guard connected else { return nil }
+    let text = config
+    let derived = await Task.detached(priority: .userInitiated) { () -> (String, String?) in
+      var error: NSError?
+      let keys = MobileDeriveKeys(text, &error)
+      return (keys, error?.localizedDescription)
+    }.value
+    if let err = derived.1 {
+      problem = err
+      return err
+    }
+    if let ans = await control("POST", "/take", text) {
+      let body = ans.body.trimmingCharacters(in: .whitespacesAndNewlines)
+      if ans.status == 200 {
+        return body.isEmpty ? NSLocalizedString("Applied", comment: "") : body
+      } else {
+        problem = body
+        return body
+      }
+    }
+    return NSLocalizedString("The tunnel did not answer.", comment: "")
+  }
+
   func parseNodesFromConfig() {
     let text = config
     if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       parsedNodes = []
+      if !directBypassActive {
+        globalRoutingMode = "rules"
+      }
       return
     }
-    let activeName = extractTOMLString(from: text, key: "active") ?? ""
-    let defaultTransport = extractTOMLString(from: text, key: "transport") ?? "udp"
-    let defaultLook = extractTOMLString(from: text, key: "look") ?? ""
+    if !directBypassActive {
+      let mode = (TOMLConfigHelper.getString(text: text, section: "route", key: "mode") ?? "").lowercased()
+      globalRoutingMode = (mode == "global") ? "global" : "rules"
+    }
+
+    let activeName = TOMLConfigHelper.getString(text: text, section: nil, key: "active") ?? ""
+    let defaultTransport = TOMLConfigHelper.getString(text: text, section: nil, key: "transport") ?? "udp"
+    let defaultLook = TOMLConfigHelper.getString(text: text, section: nil, key: "look") ?? ""
 
     var result: [NodeEntry] = []
-    let nodeURIs = extractTOMLStringArray(from: text, key: "nodes")
+    let nodeURIs = TOMLConfigHelper.getStringArray(text: text, section: nil, key: "nodes")
     if !nodeURIs.isEmpty {
       for uri in nodeURIs {
         if let entry = parseNodeURI(uri, defaultTransport: defaultTransport, defaultLook: defaultLook, activeName: activeName) {
@@ -189,29 +301,41 @@ final class TunnelModel: ObservableObject {
         }
       }
     } else {
-      let exitSpecs = extractTOMLStringArray(from: text, key: "exits")
+      let exitSpecs = TOMLConfigHelper.getStringArray(text: text, section: nil, key: "exits")
       if !exitSpecs.isEmpty {
         for spec in exitSpecs {
           guard let eq = spec.firstIndex(of: "=") else { continue }
           let name = spec[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
           let server = spec[spec.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
           guard !name.isEmpty, !server.isEmpty else { continue }
+          let hp = splitHostPort(server)
           result.append(
             NodeEntry(
               name: name,
               server: server,
+              host: hp.host,
+              port: hp.port,
               transport: defaultTransport,
               look: defaultLook,
+              sni: "",
+              password: "",
+              rawURI: "",
               isActive: name == activeName
             ))
         }
-      } else if let server = extractTOMLString(from: text, key: "server"), !server.isEmpty {
+      } else if let server = TOMLConfigHelper.getString(text: text, section: nil, key: "server"), !server.isEmpty {
+        let hp = splitHostPort(server)
         result.append(
           NodeEntry(
             name: server,
             server: server,
+            host: hp.host,
+            port: hp.port,
             transport: defaultTransport,
             look: defaultLook,
+            sni: "",
+            password: "",
+            rawURI: "",
             isActive: true
           ))
       }
@@ -222,12 +346,30 @@ final class TunnelModel: ObservableObject {
       result[0] = NodeEntry(
         name: first.name,
         server: first.server,
+        host: first.host,
+        port: first.port,
         transport: first.transport,
         look: first.look,
+        sni: first.sni,
+        password: first.password,
+        rawURI: first.rawURI,
         isActive: true
       )
     }
     parsedNodes = result
+  }
+
+  private func splitHostPort(_ server: String) -> (host: String, port: String) {
+    if server.hasPrefix("["), let close = server.firstIndex(of: "]") {
+      let host = String(server[server.index(after: server.startIndex)..<close])
+      let rest = server[server.index(after: close)...]
+      let port = rest.hasPrefix(":") ? String(rest.dropFirst()) : ""
+      return (host, port)
+    }
+    if let colon = server.lastIndex(of: ":") {
+      return (String(server[..<colon]), String(server[server.index(after: colon)...]))
+    }
+    return (server, "")
   }
 
   private func parseNodeURI(
@@ -243,12 +385,25 @@ final class TunnelModel: ObservableObject {
       name = frag.removingPercentEncoding ?? frag
     }
     var server = ""
+    var host = ""
+    var port = ""
     var transport = defaultTransport
     var look = defaultLook
+    var sni = ""
+    var password = ""
     if let comps = URLComponents(string: withoutFragment) {
-      if let host = comps.host, !host.isEmpty {
-        let displayHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
-        server = comps.port.map { "\(displayHost):\($0)" } ?? displayHost
+      if let h = comps.host, !h.isEmpty {
+        host = h
+        let displayHost = h.contains(":") && !h.hasPrefix("[") ? "[\(h)]" : h
+        if let p = comps.port {
+          port = "\(p)"
+          server = "\(displayHost):\(p)"
+        } else {
+          server = displayHost
+        }
+      }
+      if let user = comps.user {
+        password = user
       }
       if let items = comps.queryItems {
         for item in items {
@@ -257,6 +412,8 @@ final class TunnelModel: ObservableObject {
           switch item.name.lowercased() {
           case "transport": transport = val
           case "look": look = val
+          case "sni", "look-name", "servername": sni = val
+          case "password", "key", "psk": if password.isEmpty { password = val }
           default: break
           }
         }
@@ -265,162 +422,114 @@ final class TunnelModel: ObservableObject {
       let rest = withoutFragment[range.upperBound...]
       let hostPort = rest.split(separator: "?", maxSplits: 1).first ?? rest
       server = String(hostPort.split(separator: "/", maxSplits: 1).first ?? hostPort)
+      let hp = splitHostPort(server)
+      host = hp.host
+      port = hp.port
     }
     if name.isEmpty { name = server }
     guard !name.isEmpty else { return nil }
     return NodeEntry(
       name: name,
       server: server,
+      host: host,
+      port: port,
       transport: transport,
       look: look,
+      sni: sni,
+      password: password,
+      rawURI: trimmed,
       isActive: !activeName.isEmpty && name == activeName
     )
   }
 
-  private func extractTOMLString(from text: String, key: String) -> String? {
-    var inSection = false
-    for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-      let line = rawLine.trimmingCharacters(in: .whitespaces)
-      if line.hasPrefix("[") && !line.hasPrefix("[[") {
-        inSection = true
-        continue
-      }
-      if line.hasPrefix("[[") {
-        inSection = true
-        continue
-      }
-      if inSection || line.isEmpty || line.hasPrefix("#") { continue }
-      guard let eq = line.firstIndex(of: "=") else { continue }
-      let k = line[..<eq].trimmingCharacters(in: .whitespaces)
-      guard k == key else { continue }
-      let rhs = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-      return unquoteTOML(rhs)
-    }
-    return nil
-  }
+  // MARK: - Global Routing Mode
 
-  private func extractTOMLStringArray(from text: String, key: String) -> [String] {
-    let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-    var inSection = false
-    var collecting = false
-    var buffer = ""
-    for rawLine in lines {
-      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-      if !collecting {
-        if trimmed.hasPrefix("[") {
-          inSection = true
-          continue
-        }
-        if inSection || trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-        guard let eq = trimmed.firstIndex(of: "=") else { continue }
-        let k = trimmed[..<eq].trimmingCharacters(in: .whitespaces)
-        guard k == key else { continue }
-        let rhs = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-        guard rhs.hasPrefix("[") else { continue }
-        buffer = rhs
-        if rhs.contains("]") {
-          break
-        }
-        collecting = true
-      } else {
-        buffer.append("\n")
-        buffer.append(trimmed)
-        if trimmed.contains("]") {
-          break
-        }
-      }
-    }
-    guard let start = buffer.firstIndex(of: "["),
-      let end = buffer.lastIndex(of: "]"),
-      start < end
-    else { return [] }
-    let inner = buffer[buffer.index(after: start)..<end]
-    var items: [String] = []
-    var current = ""
-    var quote: Character?
-    var escape = false
-    for ch in inner {
-      if let q = quote {
-        if escape {
-          current.append(ch)
-          escape = false
-        } else if ch == "\\" && q == "\"" {
-          escape = true
-        } else if ch == q {
-          items.append(current)
-          current = ""
-          quote = nil
+  /// Sets global routing mode: "rules" (Config), "global" (Proxy), or "direct" (Direct).
+  func setGlobalRoutingMode(_ mode: String) async {
+    let normalized = mode.lowercased()
+    if normalized == "direct" {
+      directBypassActive = true
+      globalRoutingMode = "direct"
+      if connected {
+        if mayBeDirect {
+          await move(to: "")
         } else {
-          current.append(ch)
-        }
-      } else {
-        if ch == "\"" || ch == "'" {
-          quote = ch
-          current = ""
-        } else if ch == "#" {
-          // wait for newline comment end
-          continue
+          await disconnect()
+          showSwitchNotice(NSLocalizedString("Switched to Direct (tunnel paused)", comment: ""))
         }
       }
+      return
     }
-    return items
+
+    directBypassActive = false
+    let targetMode = (normalized == "global") ? "global" : "rules"
+    globalRoutingMode = targetMode
+    if !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      config = TOMLConfigHelper.setString(text: config, section: "route", key: "mode", value: targetMode)
+      save()
+      if connected {
+        _ = await hotApplyConfig()
+      }
+    }
   }
 
-  private func unquoteTOML(_ raw: String) -> String {
-    if raw.hasPrefix("\"") {
-      var out = ""
-      var escape = false
-      for ch in raw.dropFirst() {
-        if escape {
-          out.append(ch)
-          escape = false
-        } else if ch == "\\" {
-          escape = true
-        } else if ch == "\"" {
-          break
-        } else {
-          out.append(ch)
-        }
-      }
-      return out
+  // MARK: - Node CRUD
+
+  /// Adds a single node URI (`tsubasa://...`). Initializes a full config via Go core when empty.
+  @discardableResult
+  func addSingleNode(uri: String) async -> Bool {
+    let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    problem = nil
+    if config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return await makeConfig(from: trimmed)
     }
-    if raw.hasPrefix("'") {
-      if let end = raw.dropFirst().firstIndex(of: "'") {
-        return String(raw[raw.index(after: raw.startIndex)..<end])
-      }
+    config = TOMLConfigHelper.addNodeURI(trimmed, to: config)
+    save()
+    if connected {
+      _ = await hotApplyConfig()
     }
-    return raw.split(separator: "#", maxSplits: 1).first.map {
-      $0.trimmingCharacters(in: .whitespaces)
-    } ?? raw
+    return true
   }
 
-  private func updateActiveInTOML(_ text: String, to name: String) -> String {
-    let escapedName = name.replacingOccurrences(of: "\\", with: "\\\\")
-      .replacingOccurrences(of: "\"", with: "\\\"")
-    let lineToWrite = "active = \"\(escapedName)\""
-    var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-    var inSection = false
-    for i in lines.indices {
-      let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
-      if trimmed.hasPrefix("[") {
-        inSection = true
-      }
-      if !inSection, let eq = trimmed.firstIndex(of: "=") {
-        let k = trimmed[..<eq].trimmingCharacters(in: .whitespaces)
-        if k == "active" {
-          lines[i] = lineToWrite
-          return lines.joined(separator: "\n")
-        }
-      }
-    }
-    return lineToWrite + "\n" + text
+  func deleteNode(named name: String) {
+    config = TOMLConfigHelper.removeNode(named: name, from: config)
+    probeResults.removeValue(forKey: name)
+    save()
   }
 
-  // MARK: the VPN configuration
+  func updateNode(oldName: String, newURI: String) {
+    config = TOMLConfigHelper.updateNodeURI(oldName: oldName, newURI: newURI, in: config)
+    if let oldProbe = probeResults.removeValue(forKey: oldName) {
+      let newName = TOMLConfigHelper.nodeName(fromURI: newURI)
+      probeResults[newName] = oldProbe
+    }
+    save()
+  }
 
-  /// Reads what was kept, and the VPN configuration if the system has one.
+  /// Removes all nodes whose latest connectivity probe failed/timed out. Returns count removed.
+  @discardableResult
+  func removeTimeoutNodes() -> Int {
+    let timedOut = displayNodes.map(\.name).filter { name in
+      if let res = probeResults[name] { return !res.ok }
+      return false
+    }
+    guard !timedOut.isEmpty else { return 0 }
+    var updated = config
+    for name in timedOut {
+      updated = TOMLConfigHelper.removeNode(named: name, from: updated)
+      probeResults.removeValue(forKey: name)
+    }
+    config = updated
+    save()
+    return timedOut.count
+  }
+
+  // MARK: - VPN Configuration & On-Demand
+
   func load() async {
     loadSubscriptions()
+    loadTrafficTotals()
     if let file = configFile, let text = try? String(contentsOf: file, encoding: .utf8) {
       config = text
     }
@@ -431,6 +540,12 @@ final class TunnelModel: ObservableObject {
       if let manager { follow(manager) }
     } catch {
       problem = error.localizedDescription
+    }
+    // Auto-update active subscription on app open when enabled.
+    if UserDefaults.standard.bool(forKey: AppSettings.Keys.updateSubOnOpen),
+      let activeSub = activeSubscription
+    {
+      Task { _ = await refreshSubscription(activeSub) }
     }
   }
 
@@ -452,12 +567,11 @@ final class TunnelModel: ObservableObject {
     watching.forEach { $0.cancel() }
     watching = []
     if status == .connected {
+      directBypassActive = false
       if connectedSince == nil {
         connectedSince = manager.connection.connectedDate ?? Date()
       }
       heard = false
-      // Each question says which answer it has, and is answered once there is
-      // another: nothing is asked while nothing changes.
       watching = [
         keepAsking { model, since in await model.refresh(since: since) },
         keepAsking { model, since in await model.readNetwork(since: since) },
@@ -484,11 +598,11 @@ final class TunnelModel: ObservableObject {
       network = Mesh(state: "none")
       things = [:]
       asked = [:]
+      saveTrafficTotals(force: true)
       if status == .disconnected, was != .disconnected, was != .invalid { sayWhy(manager) }
     }
   }
 
-  /// Asks again and again, each time with the mark of the last answer.
   private func keepAsking(
     _ ask: @escaping @MainActor (TunnelModel, String) async -> String
   ) -> Task<Void, Never> {
@@ -502,10 +616,6 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  /// Shows why the tunnel ended, or did not start, where a reason was given: by
-  /// the extension or, for one that it ended itself, by the system. There is none
-  /// where the person turned it off. (Asked of a configuration the system has not
-  /// got yet, status .invalid, the system's call brings the application down.)
   private func sayWhy(_ manager: NETunnelProviderManager) {
     if #available(iOS 16.0, *) {
       manager.connection.fetchLastDisconnectError { [weak self] error in
@@ -519,21 +629,49 @@ final class TunnelModel: ObservableObject {
             "The system ended the tunnel: most likely it took more memory than it may.", comment: "")
           : error.localizedDescription
         Task { @MainActor in
-          if self?.status == .disconnected { self?.problem = text }  // and not on again since
+          if self?.status == .disconnected { self?.problem = text }
         }
       }
     }
   }
 
-  /// Turns the tunnel on with the configuration as it stands. The keys of its
-  /// passwords are derived here: a derivation takes 64 MiB, which this
-  /// process has and the extension has not. The system asks the person, the
-  /// first time, whether this application may add a VPN configuration.
-  func connect() async {
+  private func buildOnDemandRule(interface: String) -> NEOnDemandRuleConnect {
+    let rule = NEOnDemandRuleConnect()
+    switch interface {
+    case "wifi": rule.interfaceTypeMatch = .wiFi
+    case "cellular": rule.interfaceTypeMatch = .cellular
+    default: rule.interfaceTypeMatch = .any
+    }
+    return rule
+  }
+
+  func applyOnDemand(enabled: Bool, interface: String) async {
+    guard let manager else { return }
+    do {
+      if enabled {
+        manager.onDemandRules = [buildOnDemandRule(interface: interface)]
+        manager.isOnDemandEnabled = true
+      } else {
+        manager.isOnDemandEnabled = false
+        manager.onDemandRules = nil
+      }
+      try await manager.saveToPreferences()
+      try await manager.loadFromPreferences()
+    } catch {
+      problem = error.localizedDescription
+    }
+  }
+
+  func connect(onDemandEnabled: Bool? = nil, interface: String? = nil) async {
     guard !busy else { return }
     busy = true
     defer { busy = false }
     problem = nil
+    directBypassActive = false
+    if globalRoutingMode == "direct" {
+      globalRoutingMode = "rules"
+      config = TOMLConfigHelper.setString(text: config, section: "route", key: "mode", value: "rules")
+    }
     save()
     let text = config
     let derived = await Task.detached(priority: .userInitiated) { () -> (String, String?) in
@@ -545,17 +683,26 @@ final class TunnelModel: ObservableObject {
       problem = failed
       return
     }
+    let wantOnDemand = onDemandEnabled ?? UserDefaults.standard.bool(forKey: AppSettings.Keys.onDemandEnabled)
+    let wantInterface = interface ?? (UserDefaults.standard.string(forKey: AppSettings.Keys.onDemandInterface) ?? "any")
     do {
       let manager = self.manager ?? NETunnelProviderManager()
       let proto = NETunnelProviderProtocol()
       proto.providerBundleIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".tunnel"
-      proto.serverAddress = "yamabiko"  // shown in Settings; the servers are in the configuration
+      proto.serverAddress = "yamabiko"
       proto.providerConfiguration = [Shared.configKey: text, Shared.keysKey: derived.0]
       manager.protocolConfiguration = proto
       manager.localizedDescription = "Yamabiko"
       manager.isEnabled = true
+      if wantOnDemand {
+        manager.onDemandRules = [buildOnDemandRule(interface: wantInterface)]
+        manager.isOnDemandEnabled = true
+      } else {
+        manager.isOnDemandEnabled = false
+        manager.onDemandRules = nil
+      }
       try await manager.saveToPreferences()
-      try await manager.loadFromPreferences()  // the system's copy is the one that can be started
+      try await manager.loadFromPreferences()
       self.manager = manager
       follow(manager)
       try manager.connection.startVPNTunnel()
@@ -564,18 +711,64 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  func disconnect() {
-    manager?.connection.stopVPNTunnel()
+  func disconnect() async {
+    guard let manager else { return }
+    // Disable On Demand before stopping so iOS does not immediately auto-reconnect.
+    if manager.isOnDemandEnabled {
+      manager.isOnDemandEnabled = false
+      do {
+        try await manager.saveToPreferences()
+        try await manager.loadFromPreferences()
+      } catch {
+        // Still attempt to stop the tunnel
+      }
+    }
+    manager.connection.stopVPNTunnel()
+  }
+
+  func resetVPNProfile() async {
+    guard let manager else { return }
+    do {
+      manager.isOnDemandEnabled = false
+      manager.connection.stopVPNTunnel()
+      try await manager.removeFromPreferences()
+      self.manager = nil
+      status = .invalid
+      showSwitchNotice(NSLocalizedString("VPN profile reset", comment: ""))
+    } catch {
+      problem = error.localizedDescription
+    }
   }
 
   func clearLog() {
     log = []
   }
 
-  // MARK: node selection & latency probing
+  // MARK: - Traffic Persistence
 
-  /// Selects a node both while connected (seamless switch) and while disconnected
-  /// (persisted to config for the next start).
+  private func loadTrafficTotals() {
+    totalBytesUp = (UserDefaults.standard.object(forKey: totalUpKey) as? NSNumber)?.int64Value ?? 0
+    totalBytesDown = (UserDefaults.standard.object(forKey: totalDownKey) as? NSNumber)?.int64Value ?? 0
+  }
+
+  private func saveTrafficTotals(force: Bool = false) {
+    let now = Date()
+    guard force || now.timeIntervalSince(lastStatsSave) >= 5 else { return }
+    lastStatsSave = now
+    UserDefaults.standard.set(totalBytesUp, forKey: totalUpKey)
+    UserDefaults.standard.set(totalBytesDown, forKey: totalDownKey)
+  }
+
+  func resetTrafficStats() {
+    totalBytesUp = 0
+    totalBytesDown = 0
+    bytesUp = 0
+    bytesDown = 0
+    saveTrafficTotals(force: true)
+  }
+
+  // MARK: - Node Selection & Latency Probing
+
   func selectNode(_ name: String) async {
     if connected {
       await move(to: name)
@@ -600,17 +793,24 @@ final class TunnelModel: ObservableObject {
       config = updated
       parseNodesFromConfig()
     } else {
-      config = updateActiveInTOML(config, to: name)
+      config = TOMLConfigHelper.setString(text: config, section: nil, key: "active", value: name)
       save()
     }
   }
 
-  static let cfTestURL = "http://cp.cloudflare.com/generate_204"
-  static let cfTestHTTPSURL = "https://cp.cloudflare.com/generate_204"
+  private func resolvedActiveTestURL() -> URL? {
+    let raw = testURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    let chosen = raw.isEmpty ? Self.cfTestURL : raw
+    guard var comps = URLComponents(string: chosen), let host = comps.host, !host.isEmpty else {
+      return URL(string: Self.cfTestURL)
+    }
+    // Satisfy iOS ATS for non-exempt plain HTTP hosts when probing via URLSession.
+    if comps.scheme?.lowercased() == "http" && host.lowercased() != "cp.cloudflare.com" {
+      comps.scheme = "https"
+    }
+    return comps.url ?? URL(string: Self.cfTestURL)
+  }
 
-  /// Probes a single node end-to-end against Cloudflare 204. When probing the
-  /// currently active VPN node, routes through the live TUN via URLSession
-  /// (HTTPS for iOS ATS) so we don't open a competing duplicate session.
   func probeSingleNode(_ name: String) async {
     let trimmed = config.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !name.isEmpty, !trimmed.isEmpty, !probingNodeNames.contains(name) else { return }
@@ -618,7 +818,7 @@ final class TunnelModel: ObservableObject {
     defer { probingNodeNames.remove(name) }
 
     if connected && !inUse.isEmpty && name == inUse {
-      guard let url = URL(string: Self.cfTestURL) else {
+      guard let url = resolvedActiveTestURL() else {
         probeResults[name] = ProbeResult(ok: false, rttMs: 0)
         return
       }
@@ -638,14 +838,12 @@ final class TunnelModel: ObservableObject {
       req2.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
       req2.setValue("keep-alive", forHTTPHeaderField: "Connection")
       do {
-        // Request #1: warm up TUN DNS (names desk) and TCP handshake.
         let (_, response1) = try await session.data(for: req1)
         let code1 = (response1 as? HTTPURLResponse)?.statusCode ?? 0
         guard code1 >= 200 && code1 < 400 else {
           probeResults[name] = ProbeResult(ok: false, rttMs: 0)
           return
         }
-        // Request #2: measure true 1x end-to-end RTT on the reused socket.
         let t0 = Date()
         let (_, response2) = try await session.data(for: req2)
         let code2 = (response2 as? HTTPURLResponse)?.statusCode ?? 0
@@ -662,7 +860,8 @@ final class TunnelModel: ObservableObject {
     }
 
     let configText = config
-    let targetURL = Self.cfTestURL
+    let rawTarget = testURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    let targetURL = rawTarget.isEmpty ? Self.cfTestURL : rawTarget
     let rawJSON = await Task.detached(priority: .userInitiated) { () -> String in
       MobileProbeNodeURL(configText, name, targetURL)
     }.value
@@ -677,8 +876,6 @@ final class TunnelModel: ObservableObject {
     probeResults[name] = ProbeResult(ok: ok, rttMs: rtt)
   }
 
-  /// Probes all displayed nodes against Cloudflare 204 with bounded concurrency (3)
-  /// so each node's latency pill updates immediately as it finishes.
   func probeAllNodes() async {
     guard !probingNodes else { return }
     let names = displayNodes.map(\.name)
@@ -687,19 +884,19 @@ final class TunnelModel: ObservableObject {
       return
     }
     probingNodes = true
+    probedCount = 0
+    probeTotalCount = names.count
     defer { probingNodes = false }
 
-    // Measure the active VPN node first in isolation so it never competes with
-    // Argon2id key derivation CPU spikes or parallel UDP handshakes.
     let activeName = (connected && !inUse.isEmpty && names.contains(inUse)) ? inUse : nil
     if let activeName {
       await probeSingleNode(activeName)
+      probedCount += 1
     }
 
     let remaining = activeName == nil ? names : names.filter { $0 != activeName }
     guard !remaining.isEmpty else { return }
 
-    // Warm the Go PSK derivation cache once before concurrent probing.
     await Task.detached(priority: .userInitiated) {
       var err: NSError?
       _ = MobileDeriveKeys(configText, &err)
@@ -716,6 +913,7 @@ final class TunnelModel: ObservableObject {
         }
       }
       while await group.next() != nil {
+        probedCount += 1
         if nextIndex < remaining.count {
           let name = remaining[nextIndex]
           nextIndex += 1
@@ -727,7 +925,132 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  // MARK: subscriptions
+  // MARK: - Live Diagnostics (Rule Test / Flows / DNS)
+
+  func testRule(host: String) async -> RuleTestResult? {
+    let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, connected else { return nil }
+    if let ans = await control("GET", "/route/try?host=" + escaped(trimmed)),
+      ans.status == 200,
+      let data = ans.body.data(using: .utf8),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    {
+      return RuleTestResult(
+        way: json["way"] as? String ?? "",
+        by: json["by"] as? String ?? "",
+        exit: json["exit"] as? String ?? "",
+        problem: json["problem"] as? String ?? ""
+      )
+    }
+    if let ans = await control("GET", "/names/try?name=" + escaped(trimmed)),
+      ans.status == 200,
+      let data = ans.body.data(using: .utf8),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    {
+      return RuleTestResult(
+        way: json["verdict"] as? String ?? "",
+        by: json["by"] as? String ?? "",
+        exit: "",
+        problem: ""
+      )
+    }
+    return nil
+  }
+
+  func fetchFlows() async -> [FlowEntry] {
+    guard connected,
+      let ans = await control("GET", "/flows"),
+      ans.status == 200,
+      let data = ans.body.data(using: .utf8),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let rows = json["flows"] as? [[String: Any]]
+    else { return [] }
+    return rows.enumerated().map { idx, row in
+      let name = row["name"] as? String ?? (row["host"] as? String ?? "")
+      let dest = row["dest"] as? String ?? (row["addr"] as? String ?? "")
+      let proto = row["proto"] as? String ?? "TCP"
+      let exitName = row["exit"] as? String ?? (row["way"] as? String ?? "")
+      let lane = row["lane"] as? String ?? ""
+      let up = (row["bytes_up"] as? NSNumber)?.int64Value ?? ((row["up"] as? NSNumber)?.int64Value ?? 0)
+      let down = (row["bytes_down"] as? NSNumber)?.int64Value ?? ((row["down"] as? NSNumber)?.int64Value ?? 0)
+      let age = row["age"] as? String ?? ""
+      return FlowEntry(
+        id: "\(idx)-\(name)-\(dest)-\(proto)",
+        name: name.isEmpty ? dest : name,
+        proto: proto.uppercased(),
+        dest: dest,
+        exit: exitName,
+        lane: lane,
+        bytesUp: up,
+        bytesDown: down,
+        age: age
+      )
+    }
+  }
+
+  @discardableResult
+  func cutFlow(name: String) async -> Int {
+    guard connected,
+      let ans = await control("POST", "/flows/cut?name=" + escaped(name)),
+      ans.status == 200,
+      let data = ans.body.data(using: .utf8),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return 0 }
+    return (json["closed"] as? NSNumber)?.intValue ?? 0
+  }
+
+  func fetchDNSStatus() async -> (DNSSummary, [DNSRecordEntry])? {
+    guard connected,
+      let ans = await control("GET", "/names"),
+      ans.status == 200,
+      let data = ans.body.data(using: .utf8),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    let enabled = json["enabled"] as? Bool ?? false
+    let stats = json["stats"] as? [String: Any] ?? [:]
+    let summary = DNSSummary(
+      enabled: enabled,
+      domestic: (stats["domestic"] as? NSNumber)?.intValue ?? 0,
+      foreign: (stats["foreign"] as? NSNumber)?.intValue ?? 0,
+      blocked: (stats["blocked"] as? NSNumber)?.intValue ?? 0,
+      cached: (stats["cached"] as? NSNumber)?.intValue ?? 0,
+      total: (stats["queries"] as? NSNumber)?.intValue ?? ((stats["total"] as? NSNumber)?.intValue ?? 0)
+    )
+    let rawRecent = json["recent"] as? [[String: Any]] ?? []
+    let records = rawRecent.enumerated().map { idx, row in
+      DNSRecordEntry(
+        id: "\(idx)-\(row["name"] as? String ?? "")",
+        name: row["name"] as? String ?? "",
+        verdict: row["verdict"] as? String ?? "",
+        by: row["by"] as? String ?? ""
+      )
+    }
+    return (summary, records)
+  }
+
+  func diagnosticsReport() -> String {
+    var lines: [String] = []
+    lines.append("Yamabiko iOS Diagnostics")
+    lines.append("Core: \(version)")
+    lines.append("Status: \(status.rawValue) (connected=\(connected))")
+    lines.append("Active Node: \(selectedNodeName)")
+    lines.append("Global Routing: \(globalRoutingMode)")
+    lines.append("Nodes: \(displayNodes.count)")
+    lines.append("Subscriptions: \(subscriptions.count)")
+    lines.append("Session Traffic: ↓ \(BrandTheme.formatBytes(bytesDown)) / ↑ \(BrandTheme.formatBytes(bytesUp))")
+    lines.append("Total Traffic: ↓ \(BrandTheme.formatBytes(totalBytesDown)) / ↑ \(BrandTheme.formatBytes(totalBytesUp))")
+    if let tel = telemetry {
+      lines.append("Telemetry: RTT=\(tel.rttMs)ms loss=\(String(format: "%.2f%%", tel.loss * 100)) paths=\(tel.activePaths)/\(tel.totalPaths) conns=\(tel.connections)")
+    }
+    if let problem {
+      lines.append("Last Problem: \(problem)")
+    }
+    lines.append("--- Recent Logs ---")
+    lines.append(contentsOf: log.suffix(40))
+    return lines.joined(separator: "\n")
+  }
+
+  // MARK: - Subscriptions
 
   private func loadSubscriptions() {
     if let data = UserDefaults.standard.data(forKey: subscriptionsKey),
@@ -763,7 +1086,6 @@ final class TunnelModel: ObservableObject {
     return urlString
   }
 
-  /// Adds or updates a subscription URL, fetches it, and activates its configuration.
   func addSubscription(name: String, url: String) async -> Bool {
     let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -799,7 +1121,6 @@ final class TunnelModel: ObservableObject {
     return true
   }
 
-  /// Re-fetches a saved subscription URL and activates its updated configuration.
   @discardableResult
   func refreshSubscription(_ sub: SavedSubscription) async -> Bool {
     problem = nil
@@ -818,7 +1139,6 @@ final class TunnelModel: ObservableObject {
     return true
   }
 
-  /// Deletes a saved subscription. If it was active, clears the configuration and stops the tunnel.
   func deleteSubscription(_ sub: SavedSubscription) {
     subscriptions.removeAll { $0.id == sub.id }
     if activeSubscriptionID == sub.id {
@@ -827,14 +1147,12 @@ final class TunnelModel: ObservableObject {
       probeResults = [:]
       save()
       if status == .connected || status == .connecting || status == .reasserting {
-        disconnect()
+        Task { await disconnect() }
       }
     }
     saveSubscriptions()
   }
 
-  /// Takes what was copied elsewhere: an invitation or a share, the links of servers,
-  /// the address of a subscription, or a configuration.
   func take(pasted: String) async {
     let text = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
     problem = nil
@@ -844,7 +1162,7 @@ final class TunnelModel: ObservableObject {
     } else if text.hasPrefix("https://") || text.hasPrefix("http://") {
       _ = await addSubscription(name: "", url: text)
     } else if text.hasPrefix("tsubasa://") {
-      _ = await makeConfig(from: text)
+      _ = await addSingleNode(uri: text)
     } else {
       activeSubscriptionID = nil
       saveSubscriptions()
@@ -853,8 +1171,6 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  /// Makes a configuration from servers' links or a subscription's address, which
-  /// is fetched, or from nothing, for a phone that has no server.
   private func makeConfig(from pasted: String) async -> Bool {
     let home = Locale.current.regionCode ?? ""
     let made = await Task.detached(priority: .userInitiated) { () -> (String, String?) in
@@ -871,11 +1187,8 @@ final class TunnelModel: ObservableObject {
     return true
   }
 
-  // MARK: the network of one's own machines
+  // MARK: - Mesh Network
 
-  /// Has this phone be one of its owner's machines, by an invitation, or takes what
-  /// somebody else has shared. The tunnel is turned on for it, with a configuration
-  /// that needs no server where there is none yet.
   func join(_ line: String, as name: String) async -> Bool {
     problem = nil
     if config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -895,7 +1208,6 @@ final class TunnelModel: ObservableObject {
     _ = await tell("/mesh/leave", [:])
   }
 
-  /// Gives back what somebody else has shared.
   func drop(share id: String) async {
     _ = await tell("/mesh/leave", ["shared": id])
   }
@@ -916,8 +1228,6 @@ final class TunnelModel: ObservableObject {
     return true
   }
 
-  /// Waits for the tunnel that was just turned on; false if it ends instead, or
-  /// takes half a minute.
   private func isUp() async -> Bool {
     for _ in 0..<150 {
       if connected { return true }
@@ -927,9 +1237,6 @@ final class TunnelModel: ObservableObject {
     return false
   }
 
-  /// Reads the network, another than the one marked `since` if that is given, and
-  /// asks what there is on each machine that was not asked just now; returns the
-  /// mark of the new one.
   private func readNetwork(since: String = "") async -> String {
     let target = since.isEmpty ? "/mesh" : "/mesh?since=" + escaped(since)
     guard let answer = await control("GET", target), answer.status == 200,
@@ -948,13 +1255,13 @@ final class TunnelModel: ObservableObject {
       answer.status == 200,
       let read = try? JSONDecoder().decode(Things.self, from: Data(answer.body.utf8))
     else {
-      asked[name] = nil  // again with the next news of the network
+      asked[name] = nil
       return
     }
     things[name] = read.things ?? []
   }
 
-  // MARK: asking the tunnel
+  // MARK: - Asking the Tunnel
 
   private func send(_ request: TunnelRequest) async -> Data? {
     guard let session = manager?.connection as? NETunnelProviderSession,
@@ -969,7 +1276,6 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  /// A request to the core's control plane: the status code and the body.
   private func control(_ method: String, _ target: String, _ body: String = "") async
     -> TunnelAnswer?
   {
@@ -980,9 +1286,6 @@ final class TunnelModel: ObservableObject {
     return try? JSONDecoder().decode(TunnelAnswer.self, from: data)
   }
 
-  /// Reads the tunnel's status and what it has logged since last time. The
-  /// status is another than the one marked `since`, if that is given, and
-  /// waited for; returns the mark of the new one.
   @discardableResult
   func refresh(since: String = "") async -> String {
     var mark = ""
@@ -999,7 +1302,6 @@ final class TunnelModel: ObservableObject {
     return mark
   }
 
-  /// Shows a status, and returns its mark.
   @discardableResult
   private func take(status body: String) -> String {
     guard let data = body.data(using: .utf8),
@@ -1009,6 +1311,9 @@ final class TunnelModel: ObservableObject {
     waiting = json["waiting"] != nil
     exits = json["exits"] as? [String] ?? []
     linked = json["machines"] as? [String: String] ?? [:]
+    if let mode = json["mode"] as? String, !directBypassActive {
+      globalRoutingMode = (mode.lowercased() == "global") ? "global" : "rules"
+    }
     heard = true
     silent = false
     let stats = json["stats"] as? [String: Any] ?? [:]
@@ -1022,6 +1327,9 @@ final class TunnelModel: ObservableObject {
         let dDown = max(0, newDown - last.down)
         speedUp = Int64(Double(dUp) / dt)
         speedDown = Int64(Double(dDown) / dt)
+        totalBytesUp += dUp
+        totalBytesDown += dDown
+        saveTrafficTotals()
         speedHistoryDown.append(Double(speedDown))
         if speedHistoryDown.count > historyCount { speedHistoryDown.removeFirst() }
         speedHistoryUp.append(Double(speedUp))
@@ -1089,9 +1397,6 @@ final class TunnelModel: ObservableObject {
     return json["since"] as? String ?? ""
   }
 
-  /// Moves to another exit or node, or to none (""), or sets a lane to one.
-  /// Full-exit switches pass `cut=1` so old TCP/UDP/QUIC connections drop
-  /// immediately instead of lingering for up to 10 minutes on the previous node.
   func move(to exit: String, lane: String? = nil) async {
     guard !busy else { return }
     busy = true
@@ -1118,7 +1423,7 @@ final class TunnelModel: ObservableObject {
     if answer.status == 200 {
       take(status: answer.body)
       if lane == nil && !exit.isEmpty {
-        config = updateActiveInTOML(config, to: exit)
+        config = TOMLConfigHelper.setString(text: config, section: nil, key: "active", value: exit)
         save()
       }
       if lane == nil {
@@ -1132,7 +1437,7 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  private func showSwitchNotice(_ message: String) {
+  func showSwitchNotice(_ message: String) {
     switchNotice = message
     Task {
       try? await Task.sleep(nanoseconds: 2_500_000_000)

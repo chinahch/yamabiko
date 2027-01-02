@@ -6,37 +6,59 @@ import UIKit
 
 struct ContentView: View {
   @EnvironmentObject private var model: TunnelModel
+  @EnvironmentObject private var settings: AppSettings
   @State private var selectedTab = 0
 
   var body: some View {
     TabView(selection: $selectedTab) {
-      HomeView(selectedTab: $selectedTab)
-        .tabItem { Label("Home", systemImage: "bolt.shield.fill") }
+      HomeView()
+        .tabItem { Label("Home", systemImage: "house.fill") }
         .tag(0)
       ConfigView()
-        .tabItem { Label("Config", systemImage: "square.stack.3d.up.fill") }
+        .tabItem { Label("Config", systemImage: "doc.text.fill") }
         .tag(1)
-      MachinesView()
-        .tabItem { Label("Machines", systemImage: "network") }
+      DataView()
+        .tabItem { Label("Data", systemImage: "chart.bar.fill") }
         .tag(2)
-      LogsView()
-        .tabItem { Label("Log", systemImage: "terminal.fill") }
+      SettingsView()
+        .tabItem { Label("Settings", systemImage: "gearshape.fill") }
         .tag(3)
     }
-    .accentColor(BrandTheme.accent)
-    // The line of an invitation is an address of this application's: the camera
-    // opens it from the code on another machine.
-    .onOpenURL { model.invitation = Invitation(line: $0.absoluteString) }
+    .accentColor(settings.accentColor)
+    .onOpenURL { url in
+      let str = url.absoluteString
+      if Invitation.isOne(str) {
+        model.invitation = Invitation(line: str)
+      } else if str.lowercased().hasPrefix("tsubasa://") {
+        Task { await model.addSingleNode(uri: str) }
+      }
+    }
     .sheet(item: $model.invitation) { JoinView(line: $0.line) }
   }
 }
 
-/// Main dashboard: hero connection card, live speed & traffic sparkline, inline node
-/// switcher with latency probing, and lane routing overrides.
+private struct QRShareItem: Identifiable {
+  let id = UUID()
+  let title: String
+  let content: String
+}
+
+/// Shadowrocket-inspired Home screen (`DLWHomeViewController` layout):
+/// top control group (master toggle, global routing, connectivity test),
+/// searchable & collapsible server list with flags, latency, and `(i)` detail inspector.
 struct HomeView: View {
   @EnvironmentObject private var model: TunnelModel
-  @Binding var selectedTab: Int
-  @State private var addingSub = false
+  @EnvironmentObject private var settings: AppSettings
+
+  @State private var searchText = ""
+  @State private var groupExpanded = true
+  @State private var showingScanner = false
+  @State private var showingAddSub = false
+  @State private var showingAddNode = false
+  @State private var detailNode: NodeEntry?
+  @State private var shareItem: QRShareItem?
+  @State private var showingRemoveTimeoutConfirm = false
+  @State private var toast: String?
 
   private var isOn: Bool {
     switch model.status {
@@ -49,51 +71,169 @@ struct HomeView: View {
     model.status == .connecting || model.status == .disconnecting || model.status == .reasserting || model.busy
   }
 
+  private var routingLabel: LocalizedStringKey {
+    switch model.globalRoutingMode {
+    case "global": return "Proxy"
+    case "direct": return "Direct"
+    default: return "Config"
+    }
+  }
+
+  private var filteredAndSortedNodes: [NodeEntry] {
+    let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var list = model.displayNodes
+    if !query.isEmpty {
+      list = list.filter {
+        $0.name.lowercased().contains(query) || $0.server.lowercased().contains(query)
+      }
+    }
+    switch settings.nodeSortOrder {
+    case "ping":
+      list.sort { a, b in
+        let pa = model.probeResults[a.name]
+        let pb = model.probeResults[b.name]
+        let ra: Int64 = (pa?.ok == true) ? (pa?.rttMs ?? Int64.max) : (pa == nil ? Int64.max - 1 : Int64.max)
+        let rb: Int64 = (pb?.ok == true) ? (pb?.rttMs ?? Int64.max) : (pb == nil ? Int64.max - 1 : Int64.max)
+        if ra != rb { return ra < rb }
+        return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+      }
+    case "name":
+      list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    case "country":
+      list.sort { a, b in
+        let ka = CountryFlagHelper.countrySortKey(for: a.name)
+        let kb = CountryFlagHelper.countrySortKey(for: b.name)
+        if ka != kb { return ka < kb }
+        return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+      }
+    default:
+      break
+    }
+    return list
+  }
+
+  private var timeoutCount: Int {
+    model.displayNodes.filter { model.probeResults[$0.name]?.ok == false }.count
+  }
+
+  private var groupTitle: String {
+    if let sub = model.activeSubscription { return sub.name }
+    return NSLocalizedString("Local Servers", comment: "")
+  }
+
   var body: some View {
     NavigationView {
-      ScrollView {
-        VStack(spacing: 16) {
-          heroCard
+      ZStack {
+        List {
+          controlSection
+
           if let problem = model.problem {
-            warningCard(problem, icon: "exclamationmark.triangle.fill", color: BrandTheme.danger)
+            Section {
+              warningRow(problem, icon: "exclamationmark.triangle.fill", color: BrandTheme.danger)
+            }
           } else if model.connected && model.silent {
-            warningCard(
-              NSLocalizedString(
-                "The tunnel does not answer the application: nothing of it can be shown here.",
-                comment: ""
-              ),
-              icon: "antenna.radiowaves.left.and.right.slash",
-              color: BrandTheme.danger
-            )
+            Section {
+              warningRow(
+                NSLocalizedString(
+                  "The tunnel does not answer the application: nothing of it can be shown here.",
+                  comment: ""
+                ),
+                icon: "antenna.radiowaves.left.and.right.slash",
+                color: BrandTheme.danger
+              )
+            }
           }
-          trafficCard
+
           nodesSection
+
           if model.connected && !model.lanes.isEmpty {
             lanesSection
           }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 24)
+        .listStyle(.insetGrouped)
+        .searchable(text: $searchText, prompt: Text("Search nodes"))
+
+        if let node = detailNode {
+          NavigationLink(
+            destination: NodeDetailView(node: node),
+            isActive: Binding(
+              get: { detailNode != nil },
+              set: { if !$0 { detailNode = nil } }
+            )
+          ) { EmptyView() }
+          .hidden()
+        }
       }
-      .background(BrandTheme.background)
       .navigationTitle("Yamabiko")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .navigationBarTrailing) {
+        ToolbarItem(placement: .navigationBarLeading) {
           Button {
-            addingSub = true
+            showingScanner = true
           } label: {
-            Image(systemName: "plus.circle.fill")
-              .font(.system(size: 18, weight: .semibold))
-              .foregroundColor(BrandTheme.accent)
+            Image(systemName: "qrcode.viewfinder")
           }
-          .accessibilityLabel(Text("Add subscription"))
+          .accessibilityLabel(Text("Scan QR Code"))
+        }
+        ToolbarItem(placement: .navigationBarTrailing) {
+          Menu {
+            Button {
+              showingAddSub = true
+            } label: {
+              Label("Add subscription", systemImage: "tray.and.arrow.down")
+            }
+            Button {
+              showingAddNode = true
+            } label: {
+              Label("Add Server", systemImage: "server.rack")
+            }
+            Button {
+              showingScanner = true
+            } label: {
+              Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+            }
+            Button {
+              pasteImport()
+            } label: {
+              Label("Paste from clipboard", systemImage: "doc.on.clipboard")
+            }
+          } label: {
+            Image(systemName: "plus")
+              .font(.system(size: 17, weight: .semibold))
+          }
+          .accessibilityLabel(Text("Add"))
         }
       }
-      .sheet(isPresented: $addingSub) { AddSubscriptionSheet() }
+      .sheet(isPresented: $showingScanner) {
+        QRScannerSheet { scanned in
+          Task {
+            await model.take(pasted: scanned)
+            if model.problem == nil {
+              showToast(NSLocalizedString("Imported", comment: ""))
+            }
+          }
+        }
+      }
+      .sheet(isPresented: $showingAddSub) { AddSubscriptionSheet() }
+      .sheet(isPresented: $showingAddNode) { AddNodeSheet() }
+      .sheet(item: $shareItem) { item in
+        QRCodeSheet(title: item.title, content: item.content)
+      }
+      .confirmationDialog(
+        "Remove timed out nodes?",
+        isPresented: $showingRemoveTimeoutConfirm,
+        titleVisibility: .visible
+      ) {
+        Button("Remove Timeout Nodes", role: .destructive) {
+          let removed = model.removeTimeoutNodes()
+          showToast(String(format: NSLocalizedString("Removed %lld nodes", comment: ""), removed))
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: {
+        Text(String(format: NSLocalizedString("%lld timed out nodes will be removed from the configuration.", comment: ""), timeoutCount))
+      }
       .safeAreaInset(edge: .bottom) {
-        if let notice = model.switchNotice {
+        if let notice = model.switchNotice ?? toast {
           ToastBanner(message: notice)
             .padding(.bottom, 10)
         }
@@ -102,362 +242,273 @@ struct HomeView: View {
     .navigationViewStyle(.stack)
   }
 
-  // MARK: - Hero Status & Power Card
+  // MARK: - Top Control Group (Master Switch / Global Routing / Connectivity Test)
 
-  private var heroCard: some View {
-    let connected = model.connected && !model.waiting
-    let connecting = model.status == .connecting || model.status == .reasserting || (model.connected && model.waiting)
+  private var controlSection: some View {
+    Section {
+      // Row 1: Classic Shadowrocket master connection toggle
+      HStack(spacing: 12) {
+        Circle()
+          .fill(statusDotColor)
+          .frame(width: 9, height: 9)
 
-    return ZStack {
-      if connected {
-        BrandTheme.heroConnectedGradient
-      } else if connecting {
-        BrandTheme.heroConnectingGradient
-      } else {
-        BrandTheme.card
-      }
-
-      VStack(alignment: .leading, spacing: 14) {
-        HStack(alignment: .center, spacing: 14) {
-          VStack(alignment: .leading, spacing: 6) {
-            // Status Pill
-            HStack(spacing: 6) {
-              Circle()
-                .fill(statusDotColor)
-                .frame(width: 8, height: 8)
-              Text(statusLabel)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(isOn ? .white : .secondary)
-              if connected, let start = model.connectedSince {
-                Text(verbatim: "·")
-                  .foregroundColor(Color.white.opacity(0.5))
-                TimelineView(.periodic(from: start, by: 1)) { ctx in
-                  Text(verbatim: BrandTheme.formatDuration(from: start, to: ctx.date))
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundColor(Color.white.opacity(0.85))
-                }
+        VStack(alignment: .leading, spacing: 3) {
+          HStack(spacing: 6) {
+            Text(statusLabel)
+              .font(.system(size: 15, weight: .semibold))
+              .foregroundColor(.primary)
+            if model.connected && !model.waiting, let start = model.connectedSince {
+              TimelineView(.periodic(from: start, by: 1)) { ctx in
+                Text(verbatim: BrandTheme.formatDuration(from: start, to: ctx.date))
+                  .font(.system(size: 12, design: .monospaced))
+                  .monospacedDigit()
+                  .foregroundColor(.secondary)
               }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(
-              Capsule().fill(isOn ? Color.white.opacity(0.14) : BrandTheme.subtleSurface)
-            )
-
-            // Active Node Title
-            Text(verbatim: heroTitle)
-              .font(.system(size: 20, weight: .bold))
-              .foregroundColor(isOn ? .white : .primary)
+          }
+          if model.connected {
+            Text(verbatim: "\(activeSummaryTitle) · ↓ \(BrandTheme.formatSpeed(model.speedDown)) ↑ \(BrandTheme.formatSpeed(model.speedUp))")
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
               .lineLimit(1)
-              .minimumScaleFactor(0.8)
-
-            // Host / Subtitle
-            Text(verbatim: heroSubtitle)
+          } else {
+            Text(verbatim: activeSummaryTitle)
               .font(.system(size: 12))
-              .foregroundColor(isOn ? Color.white.opacity(0.75) : .secondary)
+              .foregroundColor(.secondary)
               .lineLimit(1)
           }
-
-          Spacer(minLength: 4)
-
-          // Tactile Power Ring Button
-          Button {
-            BrandTheme.hapticTap()
-            toggleTunnel()
-          } label: {
-            ZStack {
-              Circle()
-                .fill(powerHaloColor)
-                .frame(width: 72, height: 72)
-              Circle()
-                .fill(powerCoreColor)
-                .frame(width: 58, height: 58)
-                .shadow(color: powerShadowColor, radius: 10, x: 0, y: 4)
-              if isTransitioning {
-                ProgressView()
-                  .progressViewStyle(CircularProgressViewStyle(tint: .white))
-              } else {
-                Image(systemName: "power")
-                  .font(.system(size: 24, weight: .bold))
-                  .foregroundColor(isOn ? .white : BrandTheme.accent)
-              }
-            }
-          }
-          .buttonStyle(.plain)
-          .disabled(model.busy || model.config.isEmpty || model.changing)
-          .opacity(model.config.isEmpty ? 0.45 : 1)
-          .accessibilityLabel(Text(isOn ? "Disconnect" : "Connect"))
         }
 
-        // Bottom live telemetry strip when connected
-        if model.connected, let tel = model.telemetry {
-          HStack(spacing: 8) {
-            if tel.rttMs > 0 {
-              heroMetricChip(label: NSLocalizedString("RTT", comment: ""), value: "\(tel.rttMs) ms")
+        Spacer(minLength: 8)
+
+        if isTransitioning {
+          ProgressView()
+            .padding(.trailing, 8)
+        }
+        Toggle("", isOn: Binding(
+          get: { isOn },
+          set: { next in
+            BrandTheme.hapticTap()
+            if next {
+              Task { await model.connect(onDemandEnabled: settings.onDemandEnabled, interface: settings.onDemandInterface) }
+            } else {
+              Task { await model.disconnect() }
             }
-            heroMetricChip(
-              label: NSLocalizedString("Loss", comment: ""),
-              value: String(format: "%.1f%%", tel.loss * 100.0)
-            )
-            if tel.totalPaths > 0 {
-              heroMetricChip(
-                label: NSLocalizedString("Paths", comment: ""),
-                value: "\(tel.activePaths)/\(tel.totalPaths)"
-              )
+          }
+        ))
+        .labelsHidden()
+        .tint(BrandTheme.connected)
+        .disabled(model.busy || model.changing || (model.config.isEmpty && !isOn))
+      }
+      .padding(.vertical, 4)
+
+      // Row 2: Global Routing
+      NavigationLink(destination: GlobalRoutingView()) {
+        HStack {
+          Image(systemName: "arrow.triangle.branch")
+            .foregroundColor(settings.accentColor)
+            .frame(width: 22)
+          Text("Global Routing")
+          Spacer()
+          Text(routingLabel)
+            .foregroundColor(.secondary)
+        }
+      }
+
+      // Row 3: Connectivity Test
+      Button {
+        BrandTheme.hapticTap()
+        Task {
+          await model.probeAllNodes()
+          if settings.autoSortByPing {
+            settings.nodeSortOrder = "ping"
+          }
+        }
+      } label: {
+        HStack {
+          Image(systemName: "speedometer")
+            .foregroundColor(settings.accentColor)
+            .frame(width: 22)
+          Text("Connectivity Test")
+            .foregroundColor(.primary)
+          Spacer()
+          if model.probingNodes {
+            HStack(spacing: 6) {
+              ProgressView()
+                .scaleEffect(0.8)
+              Text(verbatim: "\(model.probedCount)/\(model.probeTotalCount)")
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .foregroundColor(.secondary)
             }
-            if tel.connections > 0 {
-              heroMetricChip(
-                label: NSLocalizedString("Conns", comment: ""),
-                value: "\(tel.connections)"
-              )
-            }
-            Spacer(minLength: 0)
+          } else {
+            Text(verbatim: testMethodLabel)
+              .font(.system(size: 13))
+              .foregroundColor(.secondary)
           }
         }
       }
-      .padding(18)
+      .disabled(model.probingNodes || model.displayNodes.isEmpty)
     }
-    .frame(maxWidth: .infinity)
-    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 20, style: .continuous)
-        .stroke(isOn ? Color.white.opacity(0.16) : BrandTheme.border, lineWidth: 0.8)
-    )
-    .shadow(color: isOn ? BrandTheme.accent.opacity(0.22) : Color.black.opacity(0.04), radius: 14, x: 0, y: 6)
-  }
-
-  private func heroMetricChip(label: String, value: String) -> some View {
-    VStack(alignment: .leading, spacing: 1) {
-      Text(verbatim: label)
-        .font(.system(size: 10, weight: .medium))
-        .foregroundColor(Color.white.opacity(0.65))
-      Text(verbatim: value)
-        .font(.system(size: 12, weight: .bold))
-        .monospacedDigit()
-        .foregroundColor(.white)
-    }
-    .padding(.horizontal, 9)
-    .padding(.vertical, 5)
-    .background(
-      RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .fill(Color.white.opacity(0.12))
-    )
   }
 
   private var statusDotColor: Color {
     switch model.status {
     case .connected: return model.waiting ? BrandTheme.connecting : BrandTheme.connected
     case .connecting, .reasserting: return BrandTheme.connecting
-    default: return Color.secondary.opacity(0.6)
+    default: return Color.secondary.opacity(0.45)
     }
   }
 
   private var statusLabel: LocalizedStringKey {
     switch model.status {
-    case .connected: return model.waiting ? "Reaching the exit …" : "Protected"
-    case .connecting: return "Reaching the exit …"
+    case .connected: return model.waiting ? "Reaching the exit …" : "Connected"
+    case .connecting: return "Connecting"
     case .reasserting: return "Coming back …"
     case .disconnecting: return "Stopping …"
-    default: return "Disconnected"
+    default: return "Not Connected"
     }
   }
 
-  private var heroTitle: String {
+  private var activeSummaryTitle: String {
     let selected = model.selectedNodeName
     if !selected.isEmpty { return selected }
-    if model.connected && model.active.isEmpty { return NSLocalizedString("Direct", comment: "") }
     return model.config.isEmpty
       ? NSLocalizedString("No node configured", comment: "")
       : NSLocalizedString("Ready to connect", comment: "")
   }
 
-  private var heroSubtitle: String {
-    let selected = model.selectedNodeName
-    if let meta = model.parsedNodes.first(where: { $0.name == selected }), !meta.server.isEmpty {
-      var parts = [meta.server]
-      if !meta.transport.isEmpty { parts.append(meta.transport.uppercased()) }
-      if !meta.look.isEmpty { parts.append(meta.look.uppercased()) }
-      return parts.joined(separator: " · ")
-    }
-    if let activeSub = model.subscriptions.first(where: { $0.id == model.activeSubscriptionID }) {
-      return activeSub.name
-    }
-    return model.config.isEmpty
-      ? NSLocalizedString("Tap + to add a subscription", comment: "")
-      : NSLocalizedString("Tap power to start tunnel", comment: "")
+  private var testMethodLabel: String {
+    if let host = URL(string: settings.testURL)?.host { return host }
+    return "HTTP"
   }
 
-  private var powerHaloColor: Color {
-    if model.connected && !model.waiting { return BrandTheme.connected.opacity(0.24) }
-    if model.status == .connecting || model.status == .reasserting || model.waiting {
-      return BrandTheme.connecting.opacity(0.22)
-    }
-    return BrandTheme.accent.opacity(0.10)
-  }
-
-  private var powerCoreColor: Color {
-    if model.connected && !model.waiting { return BrandTheme.connected }
-    if model.status == .connecting || model.status == .reasserting || model.waiting {
-      return BrandTheme.connecting
-    }
-    return BrandTheme.subtleSurface
-  }
-
-  private var powerShadowColor: Color {
-    if model.connected && !model.waiting { return BrandTheme.connected.opacity(0.45) }
-    if model.status == .connecting || model.status == .reasserting {
-      return BrandTheme.connecting.opacity(0.40)
-    }
-    return Color.clear
-  }
-
-  // MARK: - Live Throughput & Traffic Card
-
-  private var trafficCard: some View {
-    SurfaceCard(padding: 14) {
-      VStack(spacing: 10) {
-        HStack(spacing: 12) {
-          trafficStat(
-            symbol: "arrow.down.circle.fill",
-            tint: BrandTheme.accent,
-            label: "Download",
-            speed: model.connected ? BrandTheme.formatSpeed(model.speedDown) : "0 B/s",
-            total: BrandTheme.formatBytes(model.bytesDown)
-          )
-          Divider().frame(height: 36)
-          trafficStat(
-            symbol: "arrow.up.circle.fill",
-            tint: BrandTheme.connecting,
-            label: "Upload",
-            speed: model.connected ? BrandTheme.formatSpeed(model.speedUp) : "0 B/s",
-            total: BrandTheme.formatBytes(model.bytesUp)
-          )
-        }
-
-        if model.connected {
-          TrafficSparklineView(down: model.speedHistoryDown, up: model.speedHistoryUp)
-            .frame(height: 44)
-        }
-      }
-    }
-  }
-
-  private func trafficStat(symbol: String, tint: Color, label: LocalizedStringKey, speed: String, total: String) -> some View {
-    HStack(spacing: 10) {
-      Image(systemName: symbol)
-        .font(.system(size: 20))
-        .foregroundColor(tint)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(label)
-          .font(.system(size: 11, weight: .medium))
-          .foregroundColor(.secondary)
-        Text(verbatim: speed)
-          .font(.system(size: 14, weight: .bold))
-          .monospacedDigit()
-          .lineLimit(1)
-        Text(verbatim: total)
-          .font(.system(size: 11))
-          .monospacedDigit()
-          .foregroundColor(.secondary)
-      }
-      Spacer(minLength: 0)
-    }
-  }
-
-  // MARK: - Nodes Section
+  // MARK: - Nodes List Section
 
   private var nodesSection: some View {
-    let nodes = model.displayNodes
-    return VStack(alignment: .leading, spacing: 10) {
-      HStack {
-        Text("Nodes")
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundColor(.secondary)
-          .padding(.leading, 4)
-        if !nodes.isEmpty {
-          MetricPill(text: "\(nodes.count)", color: BrandTheme.accent)
-        }
-        Spacer()
-        if !nodes.isEmpty {
-          Button {
-            BrandTheme.hapticTap()
-            Task { await model.probeAllNodes() }
-          } label: {
-            HStack(spacing: 5) {
-              if model.probingNodes {
-                ProgressView()
-                  .scaleEffect(0.75)
-                  .frame(width: 12, height: 12)
-              } else {
-                Image(systemName: "speedometer")
-                  .font(.system(size: 12, weight: .semibold))
-              }
-              Text("Test Latency")
-                .font(.system(size: 12, weight: .semibold))
+    let nodes = filteredAndSortedNodes
+    return Section {
+      if model.displayNodes.isEmpty {
+        VStack(spacing: 10) {
+          Image(systemName: "server.rack")
+            .font(.system(size: 28))
+            .foregroundColor(.secondary)
+          Text("No nodes yet")
+            .font(.system(size: 15, weight: .semibold))
+          Text("Add a subscription URL or import from clipboard to get started.")
+            .font(.system(size: 12))
+            .foregroundColor(.secondary)
+            .multilineTextAlignment(.center)
+          HStack(spacing: 10) {
+            Button {
+              showingAddSub = true
+            } label: {
+              Text("Add subscription")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(settings.accentColor))
             }
-            .foregroundColor(BrandTheme.accent)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Capsule().fill(BrandTheme.accent.opacity(0.14)))
+            .buttonStyle(.plain)
+            Button {
+              pasteImport()
+            } label: {
+              Text("Paste")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(settings.accentColor)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(settings.accentColor.opacity(0.14)))
+            }
+            .buttonStyle(.plain)
           }
-          .disabled(model.probingNodes)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 16)
+      } else if groupExpanded {
+        if model.connected && model.mayBeDirect && searchText.isEmpty {
+          directRow
+        }
+        if nodes.isEmpty {
+          Text("No matching nodes")
+            .font(.system(size: 14))
+            .foregroundColor(.secondary)
+        } else {
+          ForEach(nodes) { node in
+            nodeRow(node)
+          }
         }
       }
-
-      if nodes.isEmpty {
-        SurfaceCard {
-          VStack(spacing: 12) {
-            Image(systemName: "server.rack")
-              .font(.system(size: 28))
-              .foregroundColor(.secondary)
-            Text("No nodes yet")
-              .font(.system(size: 15, weight: .semibold))
-            Text("Add a subscription URL or import from clipboard to get started.")
+    } header: {
+      HStack(spacing: 8) {
+        Button {
+          withAnimation(.easeInOut(duration: 0.2)) {
+            groupExpanded.toggle()
+          }
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: groupExpanded ? "chevron.down" : "chevron.right")
+              .font(.system(size: 11, weight: .bold))
+            Text(verbatim: groupTitle)
+              .font(.system(size: 13, weight: .semibold))
+              .lineLimit(1)
+            Text(verbatim: "(\(model.displayNodes.count))")
               .font(.system(size: 12))
               .foregroundColor(.secondary)
-              .multilineTextAlignment(.center)
-            HStack(spacing: 10) {
-              Button {
-                addingSub = true
-              } label: {
-                Label("Add subscription", systemImage: "plus")
-                  .font(.system(size: 13, weight: .semibold))
-                  .foregroundColor(.white)
-                  .padding(.horizontal, 14)
-                  .padding(.vertical, 8)
-                  .background(Capsule().fill(BrandTheme.accent))
-              }
-              Button {
-                if let text = UIPasteboard.general.string {
-                  Task { await model.take(pasted: text) }
-                }
-              } label: {
-                Label("Paste", systemImage: "doc.on.clipboard")
-                  .font(.system(size: 13, weight: .semibold))
-                  .foregroundColor(BrandTheme.accent)
-                  .padding(.horizontal, 14)
-                  .padding(.vertical, 8)
-                  .background(Capsule().fill(BrandTheme.accent.opacity(0.14)))
-              }
-            }
           }
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 6)
+          .foregroundColor(.secondary)
+          .textCase(nil)
         }
-      } else {
-        SurfaceCard(padding: 0) {
-          VStack(spacing: 0) {
-            if model.connected && model.mayBeDirect {
-              directRow
-              Divider().padding(.leading, 46)
+        .buttonStyle(.plain)
+
+        Spacer()
+
+        if let sub = model.activeSubscription {
+          if model.updatingSubscriptionID == sub.id {
+            ProgressView().scaleEffect(0.7)
+          } else {
+            Button {
+              BrandTheme.hapticTap()
+              Task {
+                let ok = await model.refreshSubscription(sub)
+                if ok {
+                  BrandTheme.hapticSuccess()
+                  showToast(NSLocalizedString("Subscription updated", comment: ""))
+                }
+              }
+            } label: {
+              Image(systemName: "arrow.clockwise")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(settings.accentColor)
             }
-            ForEach(Array(nodes.enumerated()), id: \.element.id) { idx, node in
-              nodeRow(node)
-              if idx < nodes.count - 1 {
-                Divider().padding(.leading, 46)
+            .buttonStyle(.plain)
+          }
+        }
+
+        if !model.displayNodes.isEmpty {
+          Menu {
+            Picker("Sort", selection: $settings.nodeSortOrder) {
+              Text("Default").tag("default")
+              Text("Ping").tag("ping")
+              Text("Name").tag("name")
+              Text("Country").tag("country")
+            }
+            if timeoutCount > 0 {
+              Divider()
+              Button(role: .destructive) {
+                showingRemoveTimeoutConfirm = true
+              } label: {
+                Label(
+                  String(format: NSLocalizedString("Remove Timeout (%lld)", comment: ""), timeoutCount),
+                  systemImage: "trash"
+                )
               }
             }
+          } label: {
+            Image(systemName: "arrow.up.arrow.down.circle")
+              .font(.system(size: 14, weight: .medium))
+              .foregroundColor(settings.accentColor)
           }
         }
       }
@@ -470,16 +521,17 @@ struct HomeView: View {
       BrandTheme.hapticTap()
       Task { await model.move(to: "") }
     } label: {
-      HStack(spacing: 12) {
+      HStack(spacing: 10) {
         if model.switchingToNode == "" {
-          ProgressView()
-            .scaleEffect(0.8)
-            .frame(width: 24, height: 24)
+          ProgressView().scaleEffect(0.75).frame(width: 14, height: 14)
         } else {
-          Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-            .font(.system(size: 19))
-            .foregroundColor(selected ? BrandTheme.connected : Color.secondary.opacity(0.45))
-            .frame(width: 24)
+          Circle()
+            .fill(selected ? settings.accentColor : Color.clear)
+            .overlay(
+              Circle().stroke(selected ? settings.accentColor : Color.secondary.opacity(0.35), lineWidth: 1.2)
+            )
+            .frame(width: 10, height: 10)
+            .frame(width: 14)
         }
         VStack(alignment: .leading, spacing: 2) {
           Text("Direct")
@@ -490,12 +542,8 @@ struct HomeView: View {
             .foregroundColor(.secondary)
         }
         Spacer()
-        if selected {
-          MetricPill(text: NSLocalizedString("Active", comment: ""), color: BrandTheme.connected)
-        }
       }
-      .padding(.horizontal, 14)
-      .padding(.vertical, 12)
+      .padding(.vertical, 3)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -505,140 +553,156 @@ struct HomeView: View {
   private func nodeRow(_ node: NodeEntry) -> some View {
     let probe = model.probeResults[node.name]
     let selected = node.isActive
-    return Button {
-      BrandTheme.hapticTap()
-      Task { await model.selectNode(node.name) }
-    } label: {
-      HStack(spacing: 12) {
-        if model.switchingToNode == node.name {
-          ProgressView()
-            .scaleEffect(0.8)
-            .frame(width: 24, height: 24)
-        } else {
-          Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-            .font(.system(size: 19))
-            .foregroundColor(selected ? BrandTheme.connected : Color.secondary.opacity(0.45))
-            .frame(width: 24)
-        }
+    let flag = settings.showCountryFlags ? CountryFlagHelper.flag(for: node.name) : ""
 
-        VStack(alignment: .leading, spacing: 3) {
-          Text(verbatim: node.name)
-            .font(.system(size: 15, weight: selected ? .semibold : .regular))
-            .foregroundColor(.primary)
-            .lineLimit(1)
-          HStack(spacing: 6) {
-            if !node.server.isEmpty {
-              Text(verbatim: node.server)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-            }
-            if !node.transport.isEmpty {
-              Text(verbatim: node.transport.uppercased())
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(BrandTheme.accent)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(RoundedRectangle(cornerRadius: 4).fill(BrandTheme.accent.opacity(0.12)))
-            }
-            if !node.look.isEmpty {
-              Text(verbatim: node.look.uppercased())
+    return HStack(spacing: 10) {
+      Button {
+        BrandTheme.hapticTap()
+        Task { await model.selectNode(node.name) }
+      } label: {
+        HStack(spacing: 10) {
+          if model.switchingToNode == node.name {
+            ProgressView()
+              .scaleEffect(0.7)
+              .frame(width: 14, height: 14)
+          } else {
+            Circle()
+              .fill(selected ? settings.accentColor : Color.clear)
+              .overlay(
+                Circle()
+                  .stroke(selected ? settings.accentColor : Color.clear, lineWidth: 1)
+              )
+              .frame(width: 9, height: 9)
+              .frame(width: 14)
+          }
+
+          if !flag.isEmpty {
+            Text(verbatim: flag)
+              .font(.system(size: 19))
+          }
+
+          VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: node.name)
+              .font(.system(size: 15, weight: selected ? .semibold : .regular))
+              .foregroundColor(.primary)
+              .lineLimit(1)
+            HStack(spacing: 6) {
+              Text(verbatim: protocolTag(for: node))
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundColor(.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(RoundedRectangle(cornerRadius: 4).fill(BrandTheme.subtleSurface))
+              if !node.server.isEmpty {
+                Text(verbatim: node.server)
+                  .font(.system(size: 11, design: .monospaced))
+                  .foregroundColor(.secondary)
+                  .lineLimit(1)
+              }
             }
           }
-        }
 
-        Spacer(minLength: 6)
-
-        if model.probingNodeNames.contains(node.name) {
-          ProgressView()
-            .scaleEffect(0.75)
-            .frame(width: 24, height: 24)
-        } else if let probe {
-          Button {
-            BrandTheme.hapticTap()
-            Task { await model.probeSingleNode(node.name) }
-          } label: {
-            if probe.ok {
-              MetricPill(text: "\(max(1, probe.rttMs)) ms", color: BrandTheme.rttColor(probe.rttMs))
-            } else {
-              MetricPill(text: NSLocalizedString("Timeout", comment: ""), color: BrandTheme.danger)
-            }
-          }
-          .buttonStyle(.plain)
-        } else if selected && model.connected {
-          Button {
-            BrandTheme.hapticTap()
-            Task { await model.probeSingleNode(node.name) }
-          } label: {
-            MetricPill(text: NSLocalizedString("Active", comment: ""), color: BrandTheme.connected)
-          }
-          .buttonStyle(.plain)
+          Spacer(minLength: 4)
         }
+        .contentShape(Rectangle())
       }
-      .padding(.horizontal, 14)
-      .padding(.vertical, 12)
-      .background(selected ? BrandTheme.connected.opacity(0.05) : Color.clear)
-      .contentShape(Rectangle())
+      .buttonStyle(.plain)
+      .disabled(model.busy)
+
+      // Right-aligned latency readout (tap to re-probe single node)
+      if model.probingNodeNames.contains(node.name) {
+        ProgressView()
+          .scaleEffect(0.72)
+          .frame(width: 44)
+      } else if let probe {
+        Button {
+          BrandTheme.hapticTap()
+          Task { await model.probeSingleNode(node.name) }
+        } label: {
+          Text(verbatim: probe.ok ? "\(max(1, probe.rttMs)) ms" : NSLocalizedString("Timeout", comment: ""))
+            .font(.system(size: 13, weight: .medium))
+            .monospacedDigit()
+            .foregroundColor(probe.ok ? BrandTheme.rttColor(probe.rttMs) : BrandTheme.danger)
+            .frame(minWidth: 44, alignment: .trailing)
+        }
+        .buttonStyle(.plain)
+      }
+
+      // Shadowrocket (i) detail inspector button
+      Button {
+        detailNode = node
+      } label: {
+        Image(systemName: "info.circle")
+          .font(.system(size: 17))
+          .foregroundColor(settings.accentColor)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(Text("Node Details"))
     }
-    .buttonStyle(.plain)
-    .disabled(model.busy)
+    .padding(.vertical, 3)
+    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+      Button(role: .destructive) {
+        model.deleteNode(named: node.name)
+      } label: {
+        Label("Delete", systemImage: "trash")
+      }
+      if !node.rawURI.isEmpty {
+        Button {
+          shareItem = QRShareItem(title: node.name, content: node.rawURI)
+        } label: {
+          Label("Share", systemImage: "qrcode")
+        }
+        .tint(settings.accentColor)
+      }
+      Button {
+        Task { await model.probeSingleNode(node.name) }
+      } label: {
+        Label("Test", systemImage: "speedometer")
+      }
+      .tint(.teal)
+    }
+  }
+
+  private func protocolTag(for node: NodeEntry) -> String {
+    var parts = ["TSUBASA"]
+    if !node.transport.isEmpty { parts.append(node.transport.uppercased()) }
+    if !node.look.isEmpty && node.look.lowercased() != "none" { parts.append(node.look.uppercased()) }
+    return parts.joined(separator: "·")
   }
 
   // MARK: - Lanes Section
 
   private var lanesSection: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("Lanes")
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundColor(.secondary)
-        .padding(.leading, 4)
-
-      SurfaceCard(padding: 0) {
-        VStack(spacing: 0) {
-          ForEach(Array(model.lanes.enumerated()), id: \.element.id) { idx, lane in
-            HStack {
-              VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: lane.name)
-                  .font(.system(size: 15, weight: .medium))
-                if lane.closed {
-                  Text("Closed: its node has not answered")
-                    .font(.system(size: 11))
-                    .foregroundColor(BrandTheme.danger)
-                }
-              }
-              Spacer()
-              Picker(
-                selection: Binding(
-                  get: { lane.exit },
-                  set: { next in Task { await model.move(to: next, lane: lane.name) } }
-                )
-              ) {
-                ForEach(choices(for: lane), id: \.self) { choice in
-                  Text(verbatim: choice).tag(choice)
-                }
-              } label: {
-                Text(verbatim: lane.exit)
-              }
-              .pickerStyle(.menu)
-              .disabled(model.busy)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            if idx < model.lanes.count - 1 {
-              Divider().padding(.leading, 14)
+    Section("Lanes") {
+      ForEach(model.lanes) { lane in
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: lane.name)
+              .font(.system(size: 15, weight: .medium))
+            if lane.closed {
+              Text("Closed: its node has not answered")
+                .font(.system(size: 11))
+                .foregroundColor(BrandTheme.danger)
             }
           }
+          Spacer()
+          Picker(
+            selection: Binding(
+              get: { lane.exit },
+              set: { next in Task { await model.move(to: next, lane: lane.name) } }
+            )
+          ) {
+            ForEach(choices(for: lane), id: \.self) { choice in
+              Text(verbatim: choice).tag(choice)
+            }
+          } label: {
+            Text(verbatim: lane.exit)
+          }
+          .pickerStyle(.menu)
+          .disabled(model.busy)
         }
       }
     }
   }
 
-  private func warningCard(_ message: String, icon: String, color: Color) -> some View {
+  private func warningRow(_ message: String, icon: String, color: Color) -> some View {
     HStack(alignment: .top, spacing: 10) {
       Image(systemName: icon)
         .foregroundColor(color)
@@ -648,26 +712,32 @@ struct HomeView: View {
         .foregroundColor(color)
       Spacer(minLength: 0)
     }
-    .padding(12)
-    .background(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .fill(color.opacity(0.10))
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .stroke(color.opacity(0.25), lineWidth: 0.6)
-    )
+    .padding(.vertical, 2)
   }
 
-  private func toggleTunnel() {
-    if isOn {
-      model.disconnect()
-    } else {
-      Task { await model.connect() }
+  private func pasteImport() {
+    guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !text.isEmpty
+    else { return }
+    BrandTheme.hapticTap()
+    Task {
+      await model.take(pasted: text)
+      if model.problem == nil {
+        BrandTheme.hapticSuccess()
+        showToast(NSLocalizedString("Imported", comment: ""))
+      }
     }
   }
 
   private func choices(for lane: Lane) -> [String] {
     model.exits.contains(lane.exit) ? model.exits : model.exits + [lane.exit]
+  }
+
+  private func showToast(_ text: String) {
+    toast = text
+    Task {
+      try? await Task.sleep(nanoseconds: 2_500_000_000)
+      if toast == text { toast = nil }
+    }
   }
 }

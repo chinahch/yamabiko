@@ -19,7 +19,7 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     MARKETING_VERSION: "314.67"
-    CURRENT_PROJECT_VERSION: "7"
+    CURRENT_PROJECT_VERSION: "8"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
     ENABLE_BITCODE: NO
@@ -54,6 +54,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
+        NSCameraUsageDescription: "Scan server QR codes, subscription links, and mesh invitations."
         NSAppTransportSecurity:
           NSExceptionDomains:
             cp.cloudflare.com:
@@ -62,7 +63,7 @@ targets:
         # application: the camera offers it for the code on another machine.
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
-            CFBundleURLSchemes: [tsubasa-join, tsubasa-share]
+            CFBundleURLSchemes: [tsubasa, tsubasa-join, tsubasa-share]
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

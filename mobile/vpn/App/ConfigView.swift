@@ -3,40 +3,248 @@
 import SwiftUI
 import UIKit
 
-/// Subscriptions, raw TOML configuration, and core version info.
+/// Shadowrocket-inspired Config tab:
+/// Local files (`yamabiko.toml` editor, import, export), Routing & Rules,
+/// Smart DNS, and Subscription Management.
 struct ConfigView: View {
   @EnvironmentObject private var model: TunnelModel
+  @EnvironmentObject private var settings: AppSettings
+
   @State private var editing = false
   @State private var addingSub = false
+  @State private var showingExport = false
   @State private var toast: String?
   @State private var subToDelete: SavedSubscription?
 
+  private let domesticOptions: [(code: String, label: String)] = [
+    ("cn", "CN"),
+    ("none", "Off"),
+    ("hk", "HK"),
+    ("tw", "TW"),
+    ("jp", "JP"),
+    ("us", "US"),
+  ]
+
+  private var domesticBinding: Binding<String> {
+    Binding(
+      get: {
+        let raw = TOMLConfigHelper.getString(text: model.config, section: "route", key: "domestic") ?? "cn"
+        let clean = raw.lowercased()
+        return clean.isEmpty ? "cn" : clean
+      },
+      set: { next in
+        guard !model.config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        model.config = TOMLConfigHelper.setString(text: model.config, section: "route", key: "domestic", value: next)
+        model.save()
+        if model.connected {
+          Task {
+            _ = await model.hotApplyConfig()
+            showToast(NSLocalizedString("Applied", comment: ""))
+          }
+        }
+      }
+    )
+  }
+
+  private var smartDNSBinding: Binding<Bool> {
+    Binding(
+      get: {
+        TOMLConfigHelper.getBool(text: model.config, section: "names", key: "enabled") ?? true
+      },
+      set: { next in
+        guard !model.config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        model.config = TOMLConfigHelper.setBool(text: model.config, section: "names", key: "enabled", value: next)
+        model.save()
+        if model.connected {
+          Task {
+            _ = await model.hotApplyConfig()
+            showToast(NSLocalizedString("Applied", comment: ""))
+          }
+        }
+      }
+    )
+  }
+
+  private var exportItems: [Any] {
+    if let file = model.configFile, FileManager.default.fileExists(atPath: file.path) {
+      return [file]
+    }
+    return [model.config]
+  }
+
   var body: some View {
     NavigationView {
-      ScrollView {
-        VStack(spacing: 16) {
-          if let problem = model.problem {
-            errorCard(problem)
+      List {
+        if let problem = model.problem {
+          Section {
+            HStack(alignment: .top, spacing: 10) {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(BrandTheme.danger)
+              Text(verbatim: problem)
+                .font(.system(size: 13))
+                .foregroundColor(BrandTheme.danger)
+            }
           }
-          subscriptionsSection
-          configurationSection
-          aboutSection
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 24)
+
+        // Section 1: Local Files
+        Section("Local Files") {
+          Button {
+            editing = true
+          } label: {
+            HStack(spacing: 12) {
+              Image(systemName: "checkmark.circle.fill")
+                .foregroundColor(BrandTheme.connected)
+                .font(.system(size: 18))
+              VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: "yamabiko.toml")
+                  .font(.system(size: 15, weight: .semibold))
+                  .foregroundColor(.primary)
+                Text(verbatim: "\(model.parsedNodes.count) nodes · \(BrandTheme.formatBytes(Int64(model.configByteCount)))")
+                  .font(.system(size: 12))
+                  .foregroundColor(.secondary)
+              }
+              Spacer()
+              Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.secondary)
+            }
+            .padding(.vertical, 2)
+          }
+
+          Button {
+            pasteFromClipboard()
+          } label: {
+            Label {
+              Text("Paste from clipboard")
+                .foregroundColor(.primary)
+            } icon: {
+              Image(systemName: "doc.on.clipboard")
+                .foregroundColor(settings.accentColor)
+            }
+          }
+
+          Button {
+            showingExport = true
+          } label: {
+            Label {
+              Text("Export Configuration")
+                .foregroundColor(.primary)
+            } icon: {
+              Image(systemName: "square.and.arrow.up")
+                .foregroundColor(settings.accentColor)
+            }
+          }
+          .disabled(model.config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+
+        // Section 2: Routing & Rules
+        Section("Routing & Rules") {
+          NavigationLink(destination: TestRuleView()) {
+            Label {
+              Text("Test Rule")
+            } icon: {
+              Image(systemName: "magnifyingglass")
+                .foregroundColor(settings.accentColor)
+            }
+          }
+
+          NavigationLink(destination: RulesManagerView()) {
+            HStack {
+              Label {
+                Text("Rules Management")
+              } icon: {
+                Image(systemName: "list.bullet.rectangle")
+                  .foregroundColor(settings.accentColor)
+              }
+              Spacer()
+              let count =
+                TOMLConfigHelper.getStringArray(text: model.config, section: "route", key: "direct").count
+                + TOMLConfigHelper.getStringArray(text: model.config, section: "route", key: "rules").count
+              if count > 0 {
+                Text(verbatim: "\(count)")
+                  .foregroundColor(.secondary)
+                  .monospacedDigit()
+              }
+            }
+          }
+
+          Picker(selection: domesticBinding) {
+            ForEach(domesticOptions, id: \.code) { opt in
+              Text(verbatim: opt.code == "none" ? NSLocalizedString("Off", comment: "") : opt.label)
+                .tag(opt.code)
+            }
+          } label: {
+            Label {
+              Text("Domestic Direct")
+            } icon: {
+              Image(systemName: "flag")
+                .foregroundColor(settings.accentColor)
+            }
+          }
+          .disabled(model.config.isEmpty)
+
+          Toggle(isOn: smartDNSBinding) {
+            Label {
+              Text("Smart DNS")
+            } icon: {
+              Image(systemName: "server.rack")
+                .foregroundColor(settings.accentColor)
+            }
+          }
+          .disabled(model.config.isEmpty)
+
+          NavigationLink(destination: DNSRecordsView()) {
+            Label {
+              Text("DNS Records")
+            } icon: {
+              Image(systemName: "globe")
+                .foregroundColor(settings.accentColor)
+            }
+          }
+        }
+
+        // Section 3: Subscriptions
+        Section {
+          if model.subscriptions.isEmpty {
+            Text("No subscriptions yet")
+              .font(.system(size: 14))
+              .foregroundColor(.secondary)
+          } else {
+            ForEach(model.subscriptions) { sub in
+              subscriptionRow(sub)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                  Button(role: .destructive) {
+                    subToDelete = sub
+                  } label: {
+                    Label("Delete", systemImage: "trash")
+                  }
+                }
+            }
+          }
+          Button {
+            addingSub = true
+          } label: {
+            Label("Add subscription", systemImage: "plus.circle.fill")
+              .foregroundColor(settings.accentColor)
+          }
+          .disabled(model.updatingSubscriptionID != nil)
+        } header: {
+          Text("Subscriptions")
+        } footer: {
+          Text("Add, refresh, or delete subscription links. Updates take effect on next connect.")
+        }
       }
-      .background(BrandTheme.background)
-      .navigationTitle("Configuration")
+      .listStyle(.insetGrouped)
+      .navigationTitle("Config")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .navigationBarTrailing) {
           Button {
             addingSub = true
           } label: {
-            Image(systemName: "plus.circle.fill")
-              .font(.system(size: 18, weight: .semibold))
-              .foregroundColor(BrandTheme.accent)
+            Image(systemName: "plus")
+              .font(.system(size: 17, weight: .semibold))
           }
           .disabled(model.updatingSubscriptionID != nil)
           .accessibilityLabel(Text("Add subscription"))
@@ -44,6 +252,7 @@ struct ConfigView: View {
       }
       .sheet(isPresented: $editing) { ConfigEditorSheet() }
       .sheet(isPresented: $addingSub) { AddSubscriptionSheet() }
+      .sheet(isPresented: $showingExport) { ActivityShareSheet(items: exportItems) }
       .confirmationDialog(
         "Delete subscription?",
         isPresented: Binding(
@@ -67,279 +276,55 @@ struct ConfigView: View {
         if let toast {
           ToastBanner(message: toast)
             .padding(.bottom, 10)
-            .transition(.opacity)
         }
       }
     }
     .navigationViewStyle(.stack)
   }
 
-  private func errorCard(_ message: String) -> some View {
-    HStack(alignment: .top, spacing: 10) {
-      Image(systemName: "exclamationmark.triangle.fill")
-        .foregroundColor(BrandTheme.danger)
-        .font(.system(size: 15))
-      Text(verbatim: message)
-        .font(.system(size: 13))
-        .foregroundColor(BrandTheme.danger)
-      Spacer(minLength: 0)
-    }
-    .padding(12)
-    .background(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .fill(BrandTheme.danger.opacity(0.10))
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .stroke(BrandTheme.danger.opacity(0.25), lineWidth: 0.6)
-    )
-  }
-
-  private var subscriptionsSection: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack {
-        Text("Subscriptions")
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundColor(.secondary)
-          .padding(.leading, 4)
-        Spacer()
-        if !model.subscriptions.isEmpty {
-          MetricPill(text: "\(model.subscriptions.count)", color: BrandTheme.accent)
-        }
-      }
-
-      if model.subscriptions.isEmpty {
-        SurfaceCard {
-          VStack(spacing: 12) {
-            Image(systemName: "tray.and.arrow.down")
-              .font(.system(size: 28))
-              .foregroundColor(.secondary)
-            Text("No subscriptions yet")
-              .font(.system(size: 15, weight: .semibold))
-            Text("Add a subscription URL or paste it from clipboard to import nodes.")
-              .font(.system(size: 12))
-              .foregroundColor(.secondary)
-              .multilineTextAlignment(.center)
-            HStack(spacing: 10) {
-              Button {
-                addingSub = true
-              } label: {
-                Label("Add subscription", systemImage: "plus")
-                  .font(.system(size: 13, weight: .semibold))
-                  .foregroundColor(.white)
-                  .padding(.horizontal, 14)
-                  .padding(.vertical, 8)
-                  .background(Capsule().fill(BrandTheme.accent))
-              }
-              Button {
-                pasteFromClipboard()
-              } label: {
-                Label("Paste from clipboard", systemImage: "doc.on.clipboard")
-                  .font(.system(size: 13, weight: .semibold))
-                  .foregroundColor(BrandTheme.accent)
-                  .padding(.horizontal, 14)
-                  .padding(.vertical, 8)
-                  .background(Capsule().fill(BrandTheme.accent.opacity(0.14)))
-              }
-            }
-          }
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 6)
-        }
-      } else {
-        ForEach(model.subscriptions) { sub in
-          subscriptionCard(sub)
-        }
-        Button {
-          addingSub = true
-        } label: {
-          HStack(spacing: 8) {
-            Image(systemName: "plus.circle.fill")
-              .font(.system(size: 16))
-            Text("Add subscription")
-              .font(.system(size: 14, weight: .semibold))
-            Spacer()
-          }
-          .foregroundColor(BrandTheme.accent)
-          .padding(.horizontal, 16)
-          .padding(.vertical, 12)
-          .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-              .fill(BrandTheme.card)
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-              .stroke(BrandTheme.border, lineWidth: 0.6)
-          )
-        }
-        .disabled(model.updatingSubscriptionID != nil)
-      }
-
-      Text("Add, refresh, or delete subscription links. Updates take effect the next time the tunnel is turned on.")
-        .font(.system(size: 12))
-        .foregroundColor(.secondary)
-        .padding(.horizontal, 4)
-    }
-  }
-
-  private func subscriptionCard(_ sub: SavedSubscription) -> some View {
+  private func subscriptionRow(_ sub: SavedSubscription) -> some View {
     let isActive = model.activeSubscriptionID == sub.id
     let isUpdating = model.updatingSubscriptionID == sub.id
-    return SurfaceCard(padding: 14) {
-      HStack(spacing: 12) {
-        ZStack {
-          Circle()
-            .fill((isActive ? BrandTheme.connected : BrandTheme.accent).opacity(0.15))
-            .frame(width: 38, height: 38)
-          Image(systemName: isActive ? "checkmark.shield.fill" : "link")
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundColor(isActive ? BrandTheme.connected : BrandTheme.accent)
-        }
+    return HStack(spacing: 12) {
+      Image(systemName: isActive ? "checkmark.circle.fill" : "link.circle")
+        .font(.system(size: 18))
+        .foregroundColor(isActive ? BrandTheme.connected : settings.accentColor)
 
-        VStack(alignment: .leading, spacing: 3) {
-          HStack(spacing: 6) {
-            Text(verbatim: sub.name)
-              .font(.system(size: 15, weight: .semibold))
-              .lineLimit(1)
-            if isActive {
-              MetricPill(text: NSLocalizedString("Active", comment: ""), color: BrandTheme.connected)
-            }
-          }
-          Text(verbatim: subSubtitle(sub))
-            .font(.system(size: 12))
-            .foregroundColor(.secondary)
-            .lineLimit(1)
-        }
+      VStack(alignment: .leading, spacing: 2) {
+        Text(verbatim: sub.name)
+          .font(.system(size: 15, weight: isActive ? .semibold : .regular))
+          .lineLimit(1)
+        Text(verbatim: subSubtitle(sub))
+          .font(.system(size: 12))
+          .foregroundColor(.secondary)
+          .lineLimit(1)
+      }
 
-        Spacer(minLength: 4)
+      Spacer(minLength: 4)
 
-        if isUpdating {
-          ProgressView()
-            .frame(width: 32, height: 32)
-        } else {
-          Button {
-            BrandTheme.hapticTap()
-            Task {
-              let ok = await model.refreshSubscription(sub)
-              if ok {
-                BrandTheme.hapticSuccess()
-                showToast(NSLocalizedString("Subscription updated", comment: ""))
-              }
-            }
-          } label: {
-            Image(systemName: "arrow.clockwise")
-              .font(.system(size: 15, weight: .semibold))
-              .foregroundColor(BrandTheme.accent)
-              .frame(width: 32, height: 32)
-              .background(Circle().fill(BrandTheme.accent.opacity(0.12)))
-          }
-          .buttonStyle(.plain)
-          .disabled(model.updatingSubscriptionID != nil)
-        }
-
+      if isUpdating {
+        ProgressView().scaleEffect(0.8)
+      } else {
         Button {
-          subToDelete = sub
+          BrandTheme.hapticTap()
+          Task {
+            let ok = await model.refreshSubscription(sub)
+            if ok {
+              BrandTheme.hapticSuccess()
+              showToast(NSLocalizedString("Subscription updated", comment: ""))
+            }
+          }
         } label: {
-          Image(systemName: "trash")
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundColor(BrandTheme.danger)
-            .frame(width: 32, height: 32)
-            .background(Circle().fill(BrandTheme.danger.opacity(0.10)))
+          Image(systemName: "arrow.clockwise")
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundColor(settings.accentColor)
+            .padding(6)
         }
         .buttonStyle(.plain)
-        .disabled(isUpdating)
+        .disabled(model.updatingSubscriptionID != nil)
       }
     }
-  }
-
-  private var configurationSection: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("Configuration File")
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundColor(.secondary)
-        .padding(.leading, 4)
-
-      SurfaceCard(padding: 0) {
-        VStack(spacing: 0) {
-          Button {
-            editing = true
-          } label: {
-            HStack(spacing: 12) {
-              Image(systemName: "doc.text.fill")
-                .font(.system(size: 16))
-                .foregroundColor(BrandTheme.accent)
-                .frame(width: 28)
-              VStack(alignment: .leading, spacing: 2) {
-                Text("Edit the configuration")
-                  .font(.system(size: 15, weight: .medium))
-                  .foregroundColor(.primary)
-                Text(String(format: NSLocalizedString("TOML · %lld nodes", comment: ""), model.parsedNodes.count))
-                  .font(.system(size: 12))
-                  .foregroundColor(.secondary)
-              }
-              Spacer()
-              Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.secondary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
-          }
-
-          Divider().padding(.leading, 56)
-
-          Button {
-            pasteFromClipboard()
-          } label: {
-            HStack(spacing: 12) {
-              Image(systemName: "doc.on.clipboard.fill")
-                .font(.system(size: 16))
-                .foregroundColor(BrandTheme.connecting)
-                .frame(width: 28)
-              Text("Paste a configuration")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundColor(.primary)
-              Spacer()
-              Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.secondary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
-          }
-        }
-      }
-
-      Text("Servers' links, the address of a subscription, or yamabiko's own configuration for the adapter mode. A change takes effect the next time the tunnel is turned on.")
-        .font(.system(size: 12))
-        .foregroundColor(.secondary)
-        .padding(.horizontal, 4)
-    }
-  }
-
-  private var aboutSection: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("About")
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundColor(.secondary)
-        .padding(.leading, 4)
-
-      SurfaceCard(padding: 14) {
-        HStack {
-          Image(systemName: "cpu")
-            .font(.system(size: 15))
-            .foregroundColor(.secondary)
-          Text("Core Version")
-            .font(.system(size: 14))
-          Spacer()
-          Text(verbatim: model.version)
-            .font(.system(size: 12, design: .monospaced))
-            .foregroundColor(.secondary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-        }
-      }
-    }
+    .padding(.vertical, 2)
   }
 
   private func pasteFromClipboard() {
@@ -430,10 +415,8 @@ struct AddSubscriptionSheet: View {
             .disabled(busy)
         }
         ToolbarItemGroup(placement: .confirmationAction) {
-          Button("Add") {
-            submit()
-          }
-          .disabled(busy || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          Button("Add") { submit() }
+            .disabled(busy || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
       }
     }
@@ -456,38 +439,120 @@ struct AddSubscriptionSheet: View {
   }
 }
 
-/// Full-screen monospace TOML configuration editor sheet.
+/// Full-screen monospace TOML configuration editor with Validate and Hot-Apply actions.
 struct ConfigEditorSheet: View {
   @EnvironmentObject private var model: TunnelModel
   @Environment(\.dismiss) private var dismiss
 
+  @State private var draft = ""
+  @State private var validating = false
+  @State private var applying = false
+  @State private var banner: (text: String, isError: Bool)?
+
   var body: some View {
     NavigationView {
-      TextEditor(text: $model.config)
-        .font(.system(.footnote, design: .monospaced))
-        .disableAutocorrection(true)
-        .textInputAutocapitalization(.never)
-        .padding(.horizontal, 8)
-        .navigationTitle("Configuration")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-          ToolbarItem(placement: .navigationBarLeading) {
-            Button {
-              UIPasteboard.general.string = model.config
-              BrandTheme.hapticTap()
-            } label: {
-              Image(systemName: "doc.on.doc")
-            }
-            .accessibilityLabel(Text("Copy all"))
+      VStack(spacing: 0) {
+        if let banner {
+          HStack(spacing: 8) {
+            Image(systemName: banner.isError ? "xmark.circle.fill" : "checkmark.circle.fill")
+              .foregroundColor(banner.isError ? BrandTheme.danger : BrandTheme.connected)
+            Text(verbatim: banner.text)
+              .font(.system(size: 12))
+              .foregroundColor(banner.isError ? BrandTheme.danger : .primary)
+              .lineLimit(3)
+            Spacer()
           }
-          ToolbarItem(placement: .confirmationAction) {
-            Button("Done") {
-              model.save()
-              dismiss()
-            }
-          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 8)
+          .background((banner.isError ? BrandTheme.danger : BrandTheme.connected).opacity(0.12))
         }
+
+        TextEditor(text: $draft)
+          .font(.system(.footnote, design: .monospaced))
+          .disableAutocorrection(true)
+          .textInputAutocapitalization(.never)
+          .padding(.horizontal, 8)
+      }
+      .navigationTitle("yamabiko.toml")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+        }
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+          Button {
+            UIPasteboard.general.string = draft
+            BrandTheme.hapticTap()
+            banner = (NSLocalizedString("Copied", comment: ""), false)
+          } label: {
+            Image(systemName: "doc.on.doc")
+          }
+          .accessibilityLabel(Text("Copy all"))
+
+          Button {
+            Task { await validate() }
+          } label: {
+            if validating {
+              ProgressView().scaleEffect(0.75)
+            } else {
+              Image(systemName: "checkmark.shield")
+            }
+          }
+          .disabled(validating)
+          .accessibilityLabel(Text("Validate"))
+
+          if model.connected {
+            Button {
+              Task { await saveAndApply(close: false) }
+            } label: {
+              if applying {
+                ProgressView().scaleEffect(0.75)
+              } else {
+                Text("Apply")
+              }
+            }
+            .disabled(applying)
+          }
+
+          Button("Save") {
+            model.config = draft
+            model.save()
+            dismiss()
+          }
+          .font(.system(size: 15, weight: .semibold))
+        }
+      }
+      .onAppear {
+        draft = model.config
+      }
     }
     .navigationViewStyle(.stack)
+  }
+
+  private func validate() async {
+    validating = true
+    defer { validating = false }
+    if let err = await model.validateConfig(draft) {
+      banner = (err, true)
+    } else {
+      BrandTheme.hapticSuccess()
+      banner = (NSLocalizedString("Configuration is valid", comment: ""), false)
+    }
+  }
+
+  private func saveAndApply(close: Bool) async {
+    applying = true
+    defer { applying = false }
+    if let err = await model.validateConfig(draft) {
+      banner = (err, true)
+      return
+    }
+    model.config = draft
+    model.save()
+    if let note = await model.hotApplyConfig() {
+      banner = (note, false)
+      BrandTheme.hapticSuccess()
+    }
+    if close { dismiss() }
   }
 }
