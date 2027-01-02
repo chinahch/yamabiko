@@ -376,9 +376,9 @@ struct TunnelParamsView: View {
       .disabled(model.config.isEmpty)
 
       Section("Streams") {
-        Toggle(verbatim: "TCP", isOn: streamsTCPBinding)
-        Toggle(verbatim: "UDP", isOn: streamsUDPBinding)
-        Toggle(verbatim: "HTTP/3", isOn: streamsH3Binding)
+        Toggle(isOn: streamsTCPBinding) { Text(verbatim: "TCP") }
+        Toggle(isOn: streamsUDPBinding) { Text(verbatim: "UDP") }
+        Toggle(isOn: streamsH3Binding) { Text(verbatim: "HTTP/3") }
       }
       .disabled(model.config.isEmpty)
 
